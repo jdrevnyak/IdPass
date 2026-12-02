@@ -164,6 +164,41 @@ class StudentDatabase:
             FOREIGN KEY (student_uid) REFERENCES students (id)
         )
         ''')
+
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS teacher_cards (
+            nfc_uid TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        ''')
+
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS teacher_session_events (
+            id TEXT PRIMARY KEY,
+            classroom_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            teacher_uid TEXT DEFAULT '',
+            teacher_name TEXT DEFAULT '',
+            at TIMESTAMP NOT NULL,
+            synced INTEGER DEFAULT 0
+        )
+        ''')
+
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS period_records (
+            id TEXT PRIMARY KEY,
+            classroom_id TEXT NOT NULL,
+            date TEXT NOT NULL,
+            period TEXT NOT NULL,
+            period_start TIMESTAMP,
+            period_end TIMESTAMP,
+            teacher_uid TEXT DEFAULT '',
+            teacher_name TEXT DEFAULT '',
+            unclaimed INTEGER DEFAULT 1,
+            synced INTEGER DEFAULT 0
+        )
+        ''')
         
         self.conn.commit()
         self._ensure_classroom_columns()
@@ -999,4 +1034,219 @@ class StudentDatabase:
         except Exception as e:
             self.conn.rollback()
             print(f"[DB] auto_end_breaks_at_period_end: {e}")
-    
+
+    # ------------------------------------------------------------------
+    # Teacher cards and classroom login/logout
+    # ------------------------------------------------------------------
+
+    def upsert_teacher_card(self, nfc_uid, name):
+        """Save or rename a shared teacher card locally."""
+        uid = normalize_nfc_uid(nfc_uid or "")
+        teacher_name = (name or "").strip()
+        if not uid or not teacher_name:
+            return False
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO teacher_cards (nfc_uid, name, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(nfc_uid) DO UPDATE SET
+                name = excluded.name,
+                updated_at = excluded.updated_at
+            """,
+            (uid, teacher_name, datetime.now().isoformat()),
+        )
+        self.conn.commit()
+        return True
+
+    def delete_teacher_card(self, nfc_uid):
+        uid = normalize_nfc_uid(nfc_uid or "")
+        if not uid:
+            return False
+        cursor = self.conn.cursor()
+        cursor.execute("DELETE FROM teacher_cards WHERE nfc_uid = ?", (uid,))
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def get_teacher_cards(self):
+        """Return {nfc_uid: name} for every enrolled teacher card."""
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT nfc_uid, name FROM teacher_cards")
+        return {normalize_nfc_uid(uid): name for uid, name in cursor.fetchall()}
+
+    def get_teacher_card_name(self, nfc_uid):
+        uid = normalize_nfc_uid(nfc_uid or "")
+        if not uid:
+            return None
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT name FROM teacher_cards WHERE nfc_uid = ?", (uid,))
+        row = cursor.fetchone()
+        return row[0] if row else None
+
+    def add_teacher_session_event(self, event, synced=False):
+        """Persist one login/logout event. event needs id, classroom_id, action, at."""
+        event_id = str(event.get("id") or "").strip()
+        classroom_id = str(event.get("classroom_id") or "").strip()
+        action = str(event.get("action") or "").strip().lower()
+        at = event.get("at")
+        if not event_id or not classroom_id or action not in ("login", "logout") or not at:
+            return False
+        if hasattr(at, "isoformat"):
+            at_value = at.isoformat()
+        else:
+            at_value = str(at)
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """
+            INSERT OR REPLACE INTO teacher_session_events
+            (id, classroom_id, action, teacher_uid, teacher_name, at, synced)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_id,
+                classroom_id,
+                action,
+                normalize_nfc_uid(event.get("teacher_uid") or ""),
+                str(event.get("teacher_name") or "").strip(),
+                at_value,
+                1 if synced else 0,
+            ),
+        )
+        self.conn.commit()
+        return True
+
+    def list_teacher_session_events(self, classroom_id, on_date=None):
+        """Events for a classroom, optionally limited to one calendar date."""
+        classroom_id = str(classroom_id or "").strip()
+        cursor = self.conn.cursor()
+        if on_date is None:
+            cursor.execute(
+                """
+                SELECT id, classroom_id, action, teacher_uid, teacher_name, at
+                FROM teacher_session_events
+                WHERE classroom_id = ?
+                ORDER BY at ASC
+                """,
+                (classroom_id,),
+            )
+        else:
+            day = on_date.isoformat() if hasattr(on_date, "isoformat") else str(on_date)
+            cursor.execute(
+                """
+                SELECT id, classroom_id, action, teacher_uid, teacher_name, at
+                FROM teacher_session_events
+                WHERE classroom_id = ? AND substr(at, 1, 10) = ?
+                ORDER BY at ASC
+                """,
+                (classroom_id, day),
+            )
+        rows = cursor.fetchall()
+        return [
+            {
+                "id": row[0],
+                "classroom_id": row[1],
+                "action": row[2],
+                "teacher_uid": row[3] or "",
+                "teacher_name": row[4] or "",
+                "at": row[5],
+            }
+            for row in rows
+        ]
+
+    def unsynced_teacher_session_events(self):
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, classroom_id, action, teacher_uid, teacher_name, at
+            FROM teacher_session_events
+            WHERE synced = 0
+            ORDER BY at ASC
+            """
+        )
+        return [
+            {
+                "id": row[0],
+                "classroom_id": row[1],
+                "action": row[2],
+                "teacher_uid": row[3] or "",
+                "teacher_name": row[4] or "",
+                "at": row[5],
+            }
+            for row in cursor.fetchall()
+        ]
+
+    def mark_teacher_session_events_synced(self, event_ids):
+        if not event_ids:
+            return
+        cursor = self.conn.cursor()
+        cursor.executemany(
+            "UPDATE teacher_session_events SET synced = 1 WHERE id = ?",
+            [(event_id,) for event_id in event_ids],
+        )
+        self.conn.commit()
+
+    def upsert_period_record(self, record, synced=False):
+        record_id = str(record.get("id") or "").strip()
+        if not record_id:
+            classroom_id = str(record.get("classroom_id") or "").strip()
+            day = str(record.get("date") or "").strip()
+            period = str(record.get("period") or "").strip()
+            record_id = f"{classroom_id}_{day}_{period}"
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """
+            INSERT OR REPLACE INTO period_records
+            (id, classroom_id, date, period, period_start, period_end,
+             teacher_uid, teacher_name, unclaimed, synced)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record_id,
+                str(record.get("classroom_id") or "").strip(),
+                str(record.get("date") or "").strip(),
+                str(record.get("period") or "").strip(),
+                record.get("period_start") or "",
+                record.get("period_end") or "",
+                str(record.get("teacher_uid") or "").strip(),
+                str(record.get("teacher_name") or "").strip(),
+                1 if record.get("unclaimed") else 0,
+                1 if synced else 0,
+            ),
+        )
+        self.conn.commit()
+        return record_id
+
+    def unsynced_period_records(self):
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, classroom_id, date, period, period_start, period_end,
+                   teacher_uid, teacher_name, unclaimed
+            FROM period_records
+            WHERE synced = 0
+            """
+        )
+        return [
+            {
+                "id": row[0],
+                "classroom_id": row[1],
+                "date": row[2],
+                "period": row[3],
+                "period_start": row[4],
+                "period_end": row[5],
+                "teacher_uid": row[6] or "",
+                "teacher_name": row[7] or "",
+                "unclaimed": bool(row[8]),
+            }
+            for row in cursor.fetchall()
+        ]
+
+    def mark_period_records_synced(self, record_ids):
+        if not record_ids:
+            return
+        cursor = self.conn.cursor()
+        cursor.executemany(
+            "UPDATE period_records SET synced = 1 WHERE id = ?",
+            [(record_id,) for record_id in record_ids],
+        )
+        self.conn.commit()

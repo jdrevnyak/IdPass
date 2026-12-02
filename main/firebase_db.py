@@ -1246,6 +1246,146 @@ class FirebaseDatabase:
             results["errors"].append(f"File error: {str(e)}")
             return results
 
+    # ------------------------------------------------------------------
+    # Teacher cards and classroom login/logout
+    # ------------------------------------------------------------------
+
+    def upsert_teacher_card(self, nfc_uid: str, name: str) -> bool:
+        uid = normalize_nfc_uid(nfc_uid or "")
+        teacher_name = (name or "").strip()
+        if not uid or not teacher_name:
+            return False
+        try:
+            self.db.collection("teacher_cards").document(uid).set(
+                {
+                    "nfc_uid": uid,
+                    "name": teacher_name,
+                    "updated_at": datetime.now().isoformat(),
+                }
+            )
+            return True
+        except Exception as exc:
+            print(f"[FIREBASE] upsert_teacher_card: {exc}")
+            return False
+
+    def delete_teacher_card(self, nfc_uid: str) -> bool:
+        uid = normalize_nfc_uid(nfc_uid or "")
+        if not uid:
+            return False
+        try:
+            self.db.collection("teacher_cards").document(uid).delete()
+            return True
+        except Exception as exc:
+            print(f"[FIREBASE] delete_teacher_card: {exc}")
+            return False
+
+    def get_teacher_cards(self) -> Dict[str, str]:
+        try:
+            docs = self.db.collection("teacher_cards").get()
+            cards = {}
+            for doc in docs:
+                data = doc.to_dict() or {}
+                uid = normalize_nfc_uid(data.get("nfc_uid") or doc.id)
+                name = str(data.get("name") or "").strip()
+                if uid and name:
+                    cards[uid] = name
+            return cards
+        except Exception as exc:
+            print(f"[FIREBASE] get_teacher_cards: {exc}")
+            return {}
+
+    def get_teacher_card_name(self, nfc_uid: str) -> Optional[str]:
+        uid = normalize_nfc_uid(nfc_uid or "")
+        if not uid:
+            return None
+        try:
+            doc = self.db.collection("teacher_cards").document(uid).get()
+            if not doc.exists:
+                return None
+            data = doc.to_dict() or {}
+            name = str(data.get("name") or "").strip()
+            return name or None
+        except Exception as exc:
+            print(f"[FIREBASE] get_teacher_card_name: {exc}")
+            return None
+
+    def add_teacher_session_event(self, event: Dict) -> bool:
+        event_id = str(event.get("id") or "").strip()
+        if not event_id:
+            return False
+        payload = {
+            "id": event_id,
+            "classroom_id": str(event.get("classroom_id") or "").strip(),
+            "action": str(event.get("action") or "").strip().lower(),
+            "teacher_uid": normalize_nfc_uid(event.get("teacher_uid") or ""),
+            "teacher_name": str(event.get("teacher_name") or "").strip(),
+            "at": event["at"].isoformat() if hasattr(event.get("at"), "isoformat") else str(event.get("at") or ""),
+        }
+        try:
+            self.db.collection("teacher_session_events").document(event_id).set(payload)
+            return True
+        except Exception as exc:
+            print(f"[FIREBASE] add_teacher_session_event: {exc}")
+            return False
+
+    def list_teacher_session_events(self, classroom_id: str, on_date=None) -> List[Dict]:
+        classroom_id = str(classroom_id or "").strip()
+        if not classroom_id:
+            return []
+        try:
+            docs = (
+                self.db.collection("teacher_session_events")
+                .where(filter=_FF("classroom_id", "==", classroom_id))
+                .get()
+            )
+            events = []
+            day = None
+            if on_date is not None:
+                day = on_date.isoformat() if hasattr(on_date, "isoformat") else str(on_date)
+            for doc in docs:
+                data = doc.to_dict() or {}
+                at = str(data.get("at") or "")
+                if day and not at.startswith(day):
+                    continue
+                events.append(
+                    {
+                        "id": data.get("id") or doc.id,
+                        "classroom_id": data.get("classroom_id") or classroom_id,
+                        "action": data.get("action") or "",
+                        "teacher_uid": normalize_nfc_uid(data.get("teacher_uid") or ""),
+                        "teacher_name": str(data.get("teacher_name") or "").strip(),
+                        "at": at,
+                    }
+                )
+            events.sort(key=lambda e: (e.get("at") or "", e.get("id") or ""))
+            return events
+        except Exception as exc:
+            print(f"[FIREBASE] list_teacher_session_events: {exc}")
+            return []
+
+    def upsert_period_record(self, record: Dict) -> bool:
+        classroom_id = str(record.get("classroom_id") or "").strip()
+        day = str(record.get("date") or "").strip()
+        period = str(record.get("period") or "").strip()
+        record_id = str(record.get("id") or "").strip() or f"{classroom_id}_{day}_{period}"
+        payload = {
+            "id": record_id,
+            "classroom_id": classroom_id,
+            "date": day,
+            "period": period,
+            "period_start": record.get("period_start") or "",
+            "period_end": record.get("period_end") or "",
+            "teacher_uid": str(record.get("teacher_uid") or "").strip(),
+            "teacher_name": str(record.get("teacher_name") or "").strip(),
+            "unclaimed": bool(record.get("unclaimed")),
+        }
+        try:
+            self.db.collection("period_records").document(record_id).set(payload)
+            return True
+        except Exception as exc:
+            print(f"[FIREBASE] upsert_period_record: {exc}")
+            return False
+
 
 if __name__ == "__main__":
     # Test the Firebase database

@@ -9,15 +9,23 @@ The room a reader is assigned to. An outing belongs to the classroom it started 
 _Avoid_: Destination
 
 **Teacher**:
-The adult named for this classroom. One teacher card stands in for them.
+A named adult with a teacher card.
 _Avoid_: Staff, user
 
 **Teacher card**:
-The single card enrolled for a classroom reader. A tap on that reader opens the teacher menu, ahead of any student link, and the same card may be enrolled for more than one classroom.
+The card enrolled for a teacher. A tap on any reader opens the teacher menu, ahead of any student link.
 _Avoid_: Teacher, staff card
 
+**Logged-in teacher**:
+The teacher the home screen shows for this classroom. Not necessarily who prints a pass out.
+_Avoid_: Assigned teacher, current teacher
+
+**Period record**:
+The kept row for one classroom, one period, and one date: the last teacher who was logged in during that period, or unclaimed.
+_Avoid_: Attendance, schedule
+
 **Teacher menu**:
-The actions reserved for the teacher card: end this classroom's active outings, issue a pass out, and reprint the last hall pass.
+The actions reserved for the teacher card: end this classroom's active outings, issue a pass out, reprint the last hall pass, manage the bathroom line, and log in or log out of this classroom.
 _Avoid_: Settings
 
 **Outing**:

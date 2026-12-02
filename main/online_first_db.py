@@ -11,8 +11,9 @@ import sys
 import threading
 import time
 import socket
-from typing import Dict, List
-from student_db import StudentDatabase
+from typing import Dict, List, Optional
+from student_db import StudentDatabase, normalize_nfc_uid
+from teacher_session import logged_in_teacher, migrate_device_teacher_card, period_record
 
 # Fallback polling TTL when snapshot listeners are not active (offline, or
 # transient startup window). With listeners running this path is not used.
@@ -95,6 +96,7 @@ class OnlineFirstDatabase:
         self._outing_snapshot_lock = threading.Lock()
         self._outing_snapshot: List[Dict] = []
         self._outing_listeners_active = False
+        self._teacher_cards_cache: Dict[str, str] = {}
 
         # Initialize system
         self.init_databases()
@@ -146,6 +148,10 @@ class OnlineFirstDatabase:
                 self.init_local_db()
             except Exception as e:
                 print(f"[ONLINE-FIRST] Local student cache unavailable: {e}")
+            try:
+                self.refresh_teacher_cards()
+            except Exception as e:
+                print(f"[ONLINE-FIRST] Teacher card refresh failed: {e}")
         else:
             print("[ONLINE-FIRST] Falling back to offline mode...")
             self.is_online = False
@@ -167,6 +173,10 @@ class OnlineFirstDatabase:
                     self._sync_students_to_local()
                 except Exception as e:
                     print(f"[ONLINE-FIRST] Could not sync students (will use existing local data): {e}")
+                try:
+                    self.refresh_teacher_cards()
+                except Exception as e:
+                    print(f"[ONLINE-FIRST] Teacher card refresh failed: {e}")
     
     def check_internet_connection(self, timeout=3):
         """Check if we have internet connectivity"""
@@ -371,7 +381,8 @@ class OnlineFirstDatabase:
                         self._clear_local_database()
                         print("[ONLINE-FIRST] ✓ Local data synced and cleared")
                     else:
-                        print("[ONLINE-FIRST] No offline data to sync")
+                        print("[ONLINE-FIRST] No offline outing data to sync")
+                        self._sync_teacher_state_to_firebase()
                 except Exception as e:
                     print(f"[ONLINE-FIRST] ✗ Error syncing local data: {e}")
                     # Stay online for reads; local sync can retry later.
@@ -568,6 +579,7 @@ class OnlineFirstDatabase:
             self.firebase_db.db.collection('guidance_visits').document(doc_id).set(visit_data)
 
         print(f"[ONLINE-FIRST] Synced {len(guidance_visits)} guidance visits")
+        self._sync_teacher_state_to_firebase()
     
     def _to_iso(self, timestamp):
         """Convert timestamp to ISO format"""
@@ -1094,6 +1106,246 @@ class OnlineFirstDatabase:
             return self.firebase_db.link_nfc_card_to_student(nfc_uid, student_id)
         return False, "Firebase not available"
     
+    # ------------------------------------------------------------------
+    # Teacher cards and classroom login/logout
+    # ------------------------------------------------------------------
+
+    def refresh_teacher_cards(self) -> Dict[str, str]:
+        """Load shared teacher cards into the local cache."""
+        cards: Dict[str, str] = {}
+        if self.mode == "online" and self.firebase_db:
+            try:
+                cards = self.firebase_db.get_teacher_cards() or {}
+            except Exception as exc:
+                print(f"[ONLINE-FIRST] refresh_teacher_cards firebase: {exc}")
+                cards = {}
+            if self.local_db is not None:
+                for uid, name in cards.items():
+                    try:
+                        self.local_db.upsert_teacher_card(uid, name)
+                    except Exception as exc:
+                        print(f"[ONLINE-FIRST] cache teacher card {uid}: {exc}")
+        if not cards and self.local_db is not None:
+            try:
+                cards = self.local_db.get_teacher_cards() or {}
+            except Exception as exc:
+                print(f"[ONLINE-FIRST] refresh_teacher_cards local: {exc}")
+                cards = {}
+        self._teacher_cards_cache = {
+            normalize_nfc_uid(uid): str(name).strip()
+            for uid, name in cards.items()
+            if normalize_nfc_uid(uid) and str(name).strip()
+        }
+        return dict(self._teacher_cards_cache)
+
+    def get_teacher_cards(self) -> Dict[str, str]:
+        if not self._teacher_cards_cache:
+            return self.refresh_teacher_cards()
+        return dict(self._teacher_cards_cache)
+
+    def is_teacher_card(self, nfc_uid) -> bool:
+        uid = normalize_nfc_uid(nfc_uid or "")
+        if not uid:
+            return False
+        cards = self.get_teacher_cards()
+        return uid in cards
+
+    def get_teacher_card_name(self, nfc_uid) -> Optional[str]:
+        uid = normalize_nfc_uid(nfc_uid or "")
+        if not uid:
+            return None
+        cards = self.get_teacher_cards()
+        return cards.get(uid)
+
+    def enroll_teacher_card(self, nfc_uid, name) -> bool:
+        uid = normalize_nfc_uid(nfc_uid or "")
+        teacher_name = (name or "").strip()
+        if not uid or not teacher_name:
+            return False
+        ok = False
+        if self.mode == "online" and self.firebase_db:
+            try:
+                ok = bool(self.firebase_db.upsert_teacher_card(uid, teacher_name))
+            except Exception as exc:
+                print(f"[ONLINE-FIRST] enroll_teacher_card firebase: {exc}")
+                ok = False
+        if self.local_db is not None:
+            local_ok = self.local_db.upsert_teacher_card(uid, teacher_name)
+            ok = ok or local_ok
+        self._teacher_cards_cache[uid] = teacher_name
+        return ok
+
+    def clear_teacher_card(self, nfc_uid) -> bool:
+        uid = normalize_nfc_uid(nfc_uid or "")
+        if not uid:
+            return False
+        ok = False
+        if self.mode == "online" and self.firebase_db:
+            try:
+                ok = bool(self.firebase_db.delete_teacher_card(uid))
+            except Exception as exc:
+                print(f"[ONLINE-FIRST] clear_teacher_card firebase: {exc}")
+                ok = False
+        if self.local_db is not None:
+            local_ok = self.local_db.delete_teacher_card(uid)
+            ok = ok or local_ok
+        self._teacher_cards_cache.pop(uid, None)
+        return ok
+
+    def migrate_device_teacher_card(self, teacher_card_uid, teacher_name) -> Dict[str, str]:
+        """One-time copy of a device-local teacher card into the shared set."""
+        cards = self.get_teacher_cards()
+        updated = migrate_device_teacher_card(
+            cards,
+            teacher_card_uid=normalize_nfc_uid(teacher_card_uid or ""),
+            teacher_name=(teacher_name or "").strip(),
+        )
+        uid = normalize_nfc_uid(teacher_card_uid or "")
+        if uid and uid in updated and uid not in cards:
+            self.enroll_teacher_card(uid, updated[uid])
+        return self.get_teacher_cards()
+
+    def _new_session_event_id(self, classroom_id, action, at):
+        import uuid
+        stamp = at.isoformat().replace(":", "").replace(".", "")
+        return f"{classroom_id}_{action}_{stamp}_{uuid.uuid4().hex[:8]}"
+
+    def record_teacher_session_event(self, action, teacher_uid="", teacher_name="", at=None):
+        """Append a login or logout for this classroom. Later timestamp wins."""
+        classroom_id = self.classroom_id or ""
+        if not classroom_id:
+            return False, "Classroom is not configured."
+        action = str(action or "").strip().lower()
+        if action not in ("login", "logout"):
+            return False, "Unknown action."
+        when = at or datetime.now()
+        event = {
+            "id": self._new_session_event_id(classroom_id, action, when),
+            "classroom_id": classroom_id,
+            "action": action,
+            "teacher_uid": normalize_nfc_uid(teacher_uid or ""),
+            "teacher_name": (teacher_name or "").strip(),
+            "at": when,
+        }
+        synced = False
+        if self.mode == "online" and self.firebase_db:
+            try:
+                synced = bool(self.firebase_db.add_teacher_session_event(event))
+            except Exception as exc:
+                print(f"[ONLINE-FIRST] record_teacher_session_event firebase: {exc}")
+                synced = False
+        if self.local_db is not None:
+            self.local_db.add_teacher_session_event(event, synced=synced)
+        elif not synced:
+            return False, "Unable to record teacher session."
+        return True, event
+
+    def list_teacher_session_events(self, on_date=None):
+        classroom_id = self.classroom_id or ""
+        if not classroom_id:
+            return []
+        events = []
+        if self.mode == "online" and self.firebase_db:
+            try:
+                events = self.firebase_db.list_teacher_session_events(classroom_id, on_date=on_date) or []
+            except Exception as exc:
+                print(f"[ONLINE-FIRST] list_teacher_session_events firebase: {exc}")
+                events = []
+            if self.local_db is not None:
+                for event in events:
+                    try:
+                        self.local_db.add_teacher_session_event(event, synced=True)
+                    except Exception:
+                        pass
+        if not events and self.local_db is not None:
+            events = self.local_db.list_teacher_session_events(classroom_id, on_date=on_date) or []
+        elif self.local_db is not None:
+            # Merge unsynced local events so offline writes still win by timestamp.
+            local_events = self.local_db.list_teacher_session_events(classroom_id, on_date=on_date) or []
+            by_id = {e["id"]: e for e in events}
+            for event in local_events:
+                by_id[event["id"]] = event
+            events = list(by_id.values())
+        return events
+
+    def get_logged_in_teacher(self, as_of=None):
+        when = as_of or datetime.now()
+        events = self.list_teacher_session_events(on_date=when.date())
+        return logged_in_teacher(events, as_of=when, school_day=when.date())
+
+    def teacher_login(self, teacher_uid, teacher_name, at=None):
+        return self.record_teacher_session_event(
+            "login",
+            teacher_uid=teacher_uid,
+            teacher_name=teacher_name,
+            at=at,
+        )
+
+    def teacher_logout(self, teacher_uid="", teacher_name="", at=None):
+        return self.record_teacher_session_event(
+            "logout",
+            teacher_uid=teacher_uid,
+            teacher_name=teacher_name,
+            at=at,
+        )
+
+    def save_period_record_for_window(self, period_name, period_start, period_end):
+        classroom_id = self.classroom_id or ""
+        if not classroom_id:
+            return None
+        events = self.list_teacher_session_events(on_date=period_start.date())
+        row = period_record(
+            events,
+            classroom_id=classroom_id,
+            period_name=period_name,
+            period_start=period_start,
+            period_end=period_end,
+        )
+        record_id = f"{classroom_id}_{row['date']}_{row['period']}"
+        row["id"] = record_id
+        synced = False
+        if self.mode == "online" and self.firebase_db:
+            try:
+                synced = bool(self.firebase_db.upsert_period_record(row))
+            except Exception as exc:
+                print(f"[ONLINE-FIRST] save_period_record firebase: {exc}")
+                synced = False
+        if self.local_db is not None:
+            self.local_db.upsert_period_record(row, synced=synced)
+        return row
+
+    def _sync_teacher_state_to_firebase(self):
+        """Push unsynced teacher cards, session events, and period rows."""
+        if not self.firebase_db or not self.local_db:
+            return
+        try:
+            for uid, name in (self.local_db.get_teacher_cards() or {}).items():
+                self.firebase_db.upsert_teacher_card(uid, name)
+        except Exception as exc:
+            print(f"[ONLINE-FIRST] sync teacher cards: {exc}")
+        try:
+            events = self.local_db.unsynced_teacher_session_events()
+            synced_ids = []
+            for event in events:
+                if self.firebase_db.add_teacher_session_event(event):
+                    synced_ids.append(event["id"])
+            self.local_db.mark_teacher_session_events_synced(synced_ids)
+            if synced_ids:
+                print(f"[ONLINE-FIRST] Synced {len(synced_ids)} teacher session events")
+        except Exception as exc:
+            print(f"[ONLINE-FIRST] sync teacher session events: {exc}")
+        try:
+            records = self.local_db.unsynced_period_records()
+            synced_ids = []
+            for record in records:
+                if self.firebase_db.upsert_period_record(record):
+                    synced_ids.append(record["id"])
+            self.local_db.mark_period_records_synced(synced_ids)
+            if synced_ids:
+                print(f"[ONLINE-FIRST] Synced {len(synced_ids)} period records")
+        except Exception as exc:
+            print(f"[ONLINE-FIRST] sync period records: {exc}")
+
     def force_sync(self):
         """Force sync (only relevant if offline with local data)"""
         if self.mode == "offline" and self.local_db and self.check_internet_connection():
@@ -1101,6 +1353,10 @@ class OnlineFirstDatabase:
             self._transition_to_online()
         elif self.mode == "online":
             print("[ONLINE-FIRST] Already online, no sync needed")
+            try:
+                self._sync_teacher_state_to_firebase()
+            except Exception as exc:
+                print(f"[ONLINE-FIRST] Teacher sync on force_sync: {exc}")
 
     def _pending_local_data_count(self):
         """Rows in local SQLite waiting to sync when offline."""
@@ -1119,7 +1375,24 @@ class OnlineFirstDatabase:
                 guidance_count = cursor.fetchone()[0]
             except Exception:
                 guidance_count = 0
-            return breaks_count + visits_count + water_count + guidance_count
+            try:
+                cursor.execute("SELECT COUNT(*) FROM teacher_session_events WHERE synced = 0")
+                session_count = cursor.fetchone()[0]
+            except Exception:
+                session_count = 0
+            try:
+                cursor.execute("SELECT COUNT(*) FROM period_records WHERE synced = 0")
+                period_count = cursor.fetchone()[0]
+            except Exception:
+                period_count = 0
+            return (
+                breaks_count
+                + visits_count
+                + water_count
+                + guidance_count
+                + session_count
+                + period_count
+            )
         except Exception:
             return 0
 

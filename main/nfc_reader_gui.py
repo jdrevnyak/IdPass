@@ -40,6 +40,12 @@ from printer import ThermalPrinter
 from student_db import normalize_nfc_uid, normalize_student_id_key, PERIODS
 from bathroom_line import BathroomLine
 from bathroom_line_ui import BathroomLinePlaceOverlay, BathroomLineManagerOverlay
+from teacher_session import (
+    finished_period,
+    should_reset_for_new_day,
+    student_outing_allowed,
+    teacher_menu_allowed,
+)
 
 
 class NFCReaderGUI(QMainWindow):
@@ -159,6 +165,12 @@ class NFCReaderGUI(QMainWindow):
         # Auto-end breaks during passing periods
         self._last_period = None
         self._breaks_ended_this_passing = False
+        self._session_day = datetime.now().date()
+        self._menu_teacher_uid = ""
+        self._menu_teacher_name = ""
+        self._logged_in_teacher = None
+        self._migrate_device_teacher_card()
+        self._refresh_logged_in_teacher()
         
         # Initialize overlays
         self.keypad_overlay = KeypadOverlay(self)
@@ -269,6 +281,7 @@ class NFCReaderGUI(QMainWindow):
         self.device_config = config or {}
         self.classroom_id = (self.device_config.get('classroom_id') or '').strip()
         self.classroom_label = (self.device_config.get('classroom_label') or '').strip()
+        # Legacy device fields are only used to migrate into the shared teacher set.
         self.teacher_name = (self.device_config.get('teacher_name') or '').strip()
         self.teacher_card_uid = normalize_nfc_uid(self.device_config.get('teacher_card_uid') or '')
         if not hasattr(self, "bathroom_line"):
@@ -281,7 +294,7 @@ class NFCReaderGUI(QMainWindow):
             self.settings_overlay.populate_classroom_fields()
 
     def refresh_classroom_prompt(self):
-        """Update the prompt with classroom/teacher information."""
+        """Update the prompt with classroom information."""
         if self.classroom_label:
             classroom_display = self.classroom_label
         elif self.classroom_id:
@@ -295,13 +308,15 @@ class NFCReaderGUI(QMainWindow):
         self._base_prompt_text = self.BASE_PROMPT
         self.prompt.setText(self._base_prompt_text)
 
-    def save_classroom_settings(self, classroom_id, classroom_label, teacher_name):
+    def save_classroom_settings(self, classroom_id, classroom_label, teacher_name=None):
         """Persist classroom settings and refresh UI."""
-        updated_config = update_device_config(
-            classroom_id=classroom_id.strip(),
-            classroom_label=classroom_label.strip(),
-            teacher_name=teacher_name.strip()
-        )
+        updates = {
+            "classroom_id": classroom_id.strip(),
+            "classroom_label": classroom_label.strip(),
+        }
+        if teacher_name is not None:
+            updates["teacher_name"] = teacher_name.strip()
+        updated_config = update_device_config(**updates)
         self._set_classroom_attributes(updated_config)
         if hasattr(self, "bathroom_line"):
             self.bathroom_line.adopt(self.classroom_id)
@@ -310,7 +325,43 @@ class NFCReaderGUI(QMainWindow):
                 self.db.update_classroom_context(updated_config)
             except AttributeError:
                 pass
+            try:
+                self._refresh_logged_in_teacher()
+            except Exception:
+                pass
         return updated_config
+
+    def _migrate_device_teacher_card(self):
+        """Copy this reader's old one-card enrollment into the shared set."""
+        uid = normalize_nfc_uid(getattr(self, "teacher_card_uid", "") or "")
+        name = (getattr(self, "teacher_name", "") or "").strip()
+        if not uid or not hasattr(self, "db"):
+            return
+        try:
+            self.db.migrate_device_teacher_card(uid, name or uid)
+        except Exception as exc:
+            print(f"[TEACHER] Device card migration failed: {exc}")
+
+    def _refresh_logged_in_teacher(self):
+        if not hasattr(self, "db"):
+            self._logged_in_teacher = None
+            return None
+        try:
+            self._logged_in_teacher = self.db.get_logged_in_teacher()
+        except Exception as exc:
+            print(f"[TEACHER] get_logged_in_teacher: {exc}")
+            self._logged_in_teacher = None
+        return self._logged_in_teacher
+
+    def logged_in_teacher_name(self):
+        teacher = getattr(self, "_logged_in_teacher", None) or {}
+        return (teacher.get("teacher_name") or "").strip()
+
+    def menu_teacher_name(self):
+        name = (getattr(self, "_menu_teacher_name", "") or "").strip()
+        if name:
+            return name
+        return self.logged_in_teacher_name()
     
     def load_schedule_from_firebase(self):
         """Load school schedule from Firebase, or use default if unavailable"""
@@ -447,13 +498,16 @@ class NFCReaderGUI(QMainWindow):
                 QMessageBox.critical(self, "Import Error", str(e))
 
     def update_header_datetime(self):
-        """Update the top bar with current date, time and period."""
+        """Update the top bar with current date, time, period, and logged-in teacher."""
         now = datetime.now()
         date_str = now.strftime('%d %b %Y').upper()
         time_str = now.strftime('%I:%M %p')
         text = f"{date_str} {time_str}"
         if self._current_period:
             text += f" | {self._current_period}"
+        teacher_name = self.logged_in_teacher_name()
+        if teacher_name:
+            text += f" | {teacher_name}"
         self.home.set_datetime_text(text)
     
     def setup_gpio(self):
@@ -544,6 +598,22 @@ class NFCReaderGUI(QMainWindow):
             print(f"[GUI] auto_end_breaks_at_period_end: {e}")
 
         current_period = self._determine_current_period(now)
+        previous_period = getattr(self, "_last_period", None)
+
+        # A new calendar day ignores yesterday's login events.
+        today = now.date()
+        previous_day = getattr(self, "_session_day", None)
+        if should_reset_for_new_day(previous_day, today):
+            self._refresh_logged_in_teacher()
+        self._session_day = today
+
+        finished = finished_period(previous_period, current_period, now, self.SCHEDULE)
+        if finished:
+            period_name, start_dt, end_dt = finished
+            try:
+                self.db.save_period_record_for_window(period_name, start_dt, end_dt)
+            except Exception as exc:
+                print(f"[TEACHER] period record failed: {exc}")
 
         # Auto-end all bathroom breaks during passing periods
         if current_period == "Passing":
@@ -559,6 +629,10 @@ class NFCReaderGUI(QMainWindow):
 
         # The period is rendered alongside the clock text in the top bar.
         self._current_period = current_period
+        try:
+            self._refresh_logged_in_teacher()
+        except Exception:
+            pass
         self.update_header_datetime()
 
     def _auto_end_all_breaks_during_passing(self):
@@ -646,6 +720,8 @@ class NFCReaderGUI(QMainWindow):
         entry = self._line_entry(student_id, nfc_uid, name)
         their_turn = self.bathroom_line.is_front(entry) and not self._bathroom_is_busy()
         if their_turn:
+            if self._refuse_new_student_outing():
+                return
             if self._is_bathroom_restricted(datetime.now()):
                 self.show_error_message(
                     "You can't use the bathroom during the first or last 10 minutes of class."
@@ -756,7 +832,7 @@ class NFCReaderGUI(QMainWindow):
             ("Date", now.strftime("%Y-%m-%d")),
             ("Time", now.strftime("%I:%M %p")),
             ("From", self.classroom_id or "Not set"),
-            ("Teacher", self.teacher_name or "Not set"),
+            ("Teacher", self.menu_teacher_name() or "Not set"),
             ("Going to", destination_room),
         ]
         if from_teacher_menu:
@@ -780,9 +856,13 @@ class NFCReaderGUI(QMainWindow):
         self.teacher_menu.finish_printing(ok, reason)
 
     def is_teacher_card(self, uid):
-        """This reader's enrolled card, checked before any student lookup."""
-        enrolled = normalize_nfc_uid(getattr(self, "teacher_card_uid", ""))
-        return bool(enrolled) and normalize_nfc_uid(uid) == enrolled
+        """Shared teacher cards, checked before any student lookup."""
+        try:
+            return bool(self.db.is_teacher_card(uid))
+        except Exception as exc:
+            print(f"[TEACHER] is_teacher_card failed: {exc}")
+            enrolled = normalize_nfc_uid(getattr(self, "teacher_card_uid", ""))
+            return bool(enrolled) and normalize_nfc_uid(uid) == enrolled
 
     def card_belongs_to_student(self, uid):
         """True, False, or None when the lookup itself fails."""
@@ -792,16 +872,36 @@ class NFCReaderGUI(QMainWindow):
             print(f"[TEACHER] Student lookup failed: {exc}")
             return None
 
-    def enroll_teacher_card(self, uid):
-        """Save this card as the reader’s teacher card. Does not require a classroom id."""
-        updated = update_device_config(teacher_card_uid=normalize_nfc_uid(uid))
-        self._set_classroom_attributes(updated, refresh_prompt=False)
-        return updated
+    def enroll_teacher_card(self, uid, name):
+        """Enroll a shared teacher card with a name. Does not require a classroom id."""
+        teacher_name = (name or "").strip()
+        uid = normalize_nfc_uid(uid)
+        if not uid or not teacher_name:
+            return False
+        ok = self.db.enroll_teacher_card(uid, teacher_name)
+        # Keep a local copy so a freshly enrolled reader still works offline.
+        update_device_config(teacher_card_uid=uid, teacher_name=teacher_name)
+        self.teacher_card_uid = uid
+        self.teacher_name = teacher_name
+        return ok
 
-    def clear_teacher_card(self):
-        updated = update_device_config(teacher_card_uid="")
-        self._set_classroom_attributes(updated, refresh_prompt=False)
-        return updated
+    def clear_teacher_card(self, uid=None):
+        """Remove a shared teacher card. Defaults to the card shown in settings."""
+        target = normalize_nfc_uid(uid or getattr(self, "teacher_card_uid", "") or "")
+        if not target:
+            return False
+        ok = self.db.clear_teacher_card(target)
+        if target == normalize_nfc_uid(getattr(self, "teacher_card_uid", "") or ""):
+            updated = update_device_config(teacher_card_uid="", teacher_name="")
+            self._set_classroom_attributes(updated, refresh_prompt=False)
+        return ok
+
+    def list_teacher_cards(self):
+        try:
+            return self.db.get_teacher_cards()
+        except Exception as exc:
+            print(f"[TEACHER] list_teacher_cards: {exc}")
+            return {}
 
     def _accept_teacher_toggle(self):
         """Ignore a second read of the teacher card within about a second."""
@@ -815,10 +915,63 @@ class NFCReaderGUI(QMainWindow):
         self._last_teacher_toggle = now
         return True
 
-    def _open_teacher_menu(self):
+    def _open_teacher_menu(self, uid=None):
         if not self._accept_teacher_toggle():
             return
+        now = datetime.now()
+        if not teacher_menu_allowed(now, self.SCHEDULE):
+            self.show_error_message("Teacher menu is only available during the school day.")
+            return
+        card_uid = normalize_nfc_uid(uid or "")
+        name = ""
+        if card_uid:
+            try:
+                name = self.db.get_teacher_card_name(card_uid) or ""
+            except Exception:
+                name = ""
+        self._menu_teacher_uid = card_uid
+        self._menu_teacher_name = name
         self.teacher_menu.show_overlay()
+
+    def teacher_log_in(self):
+        """Make the teacher who opened the menu the logged-in teacher."""
+        uid = normalize_nfc_uid(getattr(self, "_menu_teacher_uid", "") or "")
+        name = (getattr(self, "_menu_teacher_name", "") or "").strip()
+        if not uid and not name:
+            return False, "No teacher card on this menu."
+        ok, result = self.db.teacher_login(uid, name or uid)
+        if not ok:
+            return False, result
+        self._refresh_logged_in_teacher()
+        self.update_header_datetime()
+        return True, "Logged in."
+
+    def teacher_log_out(self):
+        """Clear the logged-in teacher for this classroom."""
+        current = getattr(self, "_logged_in_teacher", None) or {}
+        ok, result = self.db.teacher_logout(
+            teacher_uid=current.get("teacher_uid") or "",
+            teacher_name=current.get("teacher_name") or "",
+        )
+        if not ok:
+            return False, result
+        self._refresh_logged_in_teacher()
+        self.update_header_datetime()
+        return True, "Logged out."
+
+    def _refuse_new_student_outing(self):
+        """True when a new outing or line join is refused outside a period."""
+        now = datetime.now()
+        if student_outing_allowed(now, self.SCHEDULE):
+            return False
+        label = self._determine_current_period(now)
+        if label == "Passing":
+            self.show_error_message("Hall passes start when the next period begins.")
+        elif label == "Before School":
+            self.show_error_message("Hall passes are not available before school.")
+        else:
+            self.show_error_message("Hall passes are not available after school.")
+        return True
 
     def end_active_outings(self, dialog_parent):
         """End every active outing for this classroom.
@@ -1060,6 +1213,9 @@ class NFCReaderGUI(QMainWindow):
                 self.show_error_message(message)
             return
 
+        if self._refuse_new_student_outing():
+            return
+
         if self._on_non_bathroom_outing(entry):
             self.show_error_message("End your other visit before using the bathroom.")
             return
@@ -1213,6 +1369,8 @@ class NFCReaderGUI(QMainWindow):
             else:
                 self.show_error_message(message)
         else:
+            if self._refuse_new_student_outing():
+                return
             success, message = self.db.start_nurse_visit(**visit_kwargs)
             if success:
                 ended_existing_visit = "previous nurse visit ended" in str(message).lower()
@@ -1281,6 +1439,8 @@ class NFCReaderGUI(QMainWindow):
             else:
                 self.show_error_message(message)
         else:
+            if self._refuse_new_student_outing():
+                return
             success, message = self.db.start_water_visit(**visit_kwargs)
             if success:
                 ended_existing_visit = "previous water visit ended" in str(message).lower()
@@ -1348,6 +1508,8 @@ class NFCReaderGUI(QMainWindow):
             else:
                 self.show_error_message(message)
         else:
+            if self._refuse_new_student_outing():
+                return
             success, message = self.db.start_guidance_visit(**visit_kwargs)
             if success:
                 ended_existing_visit = "previous guidance visit ended" in str(message).lower()
@@ -1460,16 +1622,14 @@ class NFCReaderGUI(QMainWindow):
         if self.line_place_overlay.isVisible():
             self.line_place_overlay.hide()
             if teacher:
-                if self._accept_teacher_toggle():
-                    self.teacher_menu.show_overlay()
+                self._open_teacher_menu(uid)
                 return
 
         visit = self._open_visit_overlay()
         if visit is not None:
             if teacher:
-                if self._accept_teacher_toggle():
-                    visit.hide()
-                    self.teacher_menu.show_overlay()
+                visit.hide()
+                self._open_teacher_menu(uid)
                 return
             visit.process_card(uid)
             return
@@ -1489,14 +1649,13 @@ class NFCReaderGUI(QMainWindow):
 
         if self.break_picker_overlay.isVisible():
             if teacher:
-                if self._accept_teacher_toggle():
-                    self.break_picker_overlay.hide()
-                    self.teacher_menu.show_overlay()
+                self.break_picker_overlay.hide()
+                self._open_teacher_menu(uid)
                 return
             self.break_picker_overlay.hide()
 
         if teacher:
-            self._open_teacher_menu()
+            self._open_teacher_menu(uid)
             return
 
         print(f"[DEBUG] Processing NFC tap with UID: {uid}")

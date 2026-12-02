@@ -923,9 +923,9 @@ class SettingsOverlay(QWidget):
         _add_field_row("Display name (optional)", self.classroom_label_input, "Shown on device / passes")
 
         self.teacher_name_input = QLineEdit()
-        _add_field_row("Teacher", self.teacher_name_input, "Teacher for this device")
+        _add_field_row("Teacher name for card", self.teacher_name_input, "Name saved with the next enroll tap")
 
-        self.teacher_card_status = QLabel("No teacher card")
+        self.teacher_card_status = QLabel("No teacher cards")
         self.teacher_card_status.setWordWrap(True)
         self.teacher_card_status.setStyleSheet(
             "color: #23405a; font-size: 14px; font-weight: bold;"
@@ -946,7 +946,7 @@ class SettingsOverlay(QWidget):
         self.enroll_teacher_card_btn.clicked.connect(self._arm_teacher_enroll)
         card_buttons.addWidget(self.enroll_teacher_card_btn, 1)
 
-        self.clear_teacher_card_btn = QPushButton("Clear teacher card")
+        self.clear_teacher_card_btn = QPushButton("Clear last card")
         self.clear_teacher_card_btn.setStyleSheet(
             "QPushButton { background: #e0e0e0; color: #23405a; border-radius: 8px; "
             "padding: 8px 12px; font-size: 13px; min-height: 40px; } "
@@ -1153,7 +1153,7 @@ class SettingsOverlay(QWidget):
         self._keyboard_fields = {}
         self._register_keyboard_field(self.classroom_id_input, "Classroom ID")
         self._register_keyboard_field(self.classroom_label_input, "Display Name")
-        self._register_keyboard_field(self.teacher_name_input, "Teacher")
+        self._register_keyboard_field(self.teacher_name_input, "Teacher name for card")
         self.populate_classroom_fields()
         self.refresh_printer_devices()
         self._install_enroll_disarm_filters()
@@ -1328,25 +1328,47 @@ class SettingsOverlay(QWidget):
         for widget in self.findChildren(QPushButton) + self.findChildren(QComboBox):
             widget.installEventFilter(self)
 
+    def _teacher_cards(self):
+        if hasattr(self.parent, "list_teacher_cards"):
+            try:
+                return self.parent.list_teacher_cards() or {}
+            except Exception:
+                pass
+        return {}
+
     def _teacher_card_enrolled(self):
-        uid = getattr(self.parent, "teacher_card_uid", None)
-        if uid is None:
-            uid = (getattr(self.parent, "device_config", {}) or {}).get("teacher_card_uid", "")
-        return bool(str(uid or "").strip())
+        return bool(self._teacher_cards())
 
     def _refresh_teacher_card_status(self):
         if self._enroll_armed:
-            self.teacher_card_status.setText("Tap the teacher card")
+            name = self.teacher_name_input.text().strip()
+            self.teacher_card_status.setText(
+                f"Tap the teacher card for {name}" if name else "Tap the teacher card"
+            )
             return
-        if self._teacher_card_enrolled():
-            self.teacher_card_status.setText("Teacher card enrolled")
+        cards = self._teacher_cards()
+        if not cards:
+            self.teacher_card_status.setText("No teacher cards")
+            return
+        names = sorted({str(name).strip() for name in cards.values() if str(name).strip()})
+        if len(names) == 1:
+            self.teacher_card_status.setText(f"Teacher cards: {names[0]}")
         else:
-            self.teacher_card_status.setText("No teacher card")
+            self.teacher_card_status.setText(f"Teacher cards: {len(names)} enrolled")
 
     def is_enroll_armed(self):
         return self._enroll_armed
 
     def _arm_teacher_enroll(self):
+        name = self.teacher_name_input.text().strip()
+        if not name:
+            QMessageBox.warning(
+                self,
+                "Teacher name required",
+                "Enter the teacher name, then tap Enroll and the teacher card.",
+            )
+            self.teacher_name_input.setFocus()
+            return
         self._enroll_armed = True
         self._refresh_teacher_card_status()
 
@@ -1357,8 +1379,12 @@ class SettingsOverlay(QWidget):
         self._refresh_teacher_card_status()
 
     def accept_teacher_card_tap(self, uid):
-        """Enroll the tapped card, or keep waiting when the card is a student's."""
+        """Enroll the tapped card with the typed name, or keep waiting."""
         if not self._enroll_armed:
+            return
+        name = self.teacher_name_input.text().strip()
+        if not name:
+            self.teacher_card_status.setText("Enter a teacher name, then tap the card.")
             return
         belongs = self.parent.card_belongs_to_student(uid)
         if belongs is None:
@@ -1367,22 +1393,39 @@ class SettingsOverlay(QWidget):
         if belongs:
             self.teacher_card_status.setText("That card belongs to a student. Tap the teacher card.")
             return
-        self.parent.enroll_teacher_card(uid)
+        self.parent.enroll_teacher_card(uid, name)
         self._enroll_armed = False
+        self._last_enrolled_uid = uid
         self._refresh_teacher_card_status()
 
     def _clear_teacher_card(self):
         self._disarm_teacher_enroll()
+        uid = getattr(self, "_last_enrolled_uid", None)
+        if not uid:
+            uid = (getattr(self.parent, "device_config", {}) or {}).get("teacher_card_uid", "")
+        if not uid:
+            cards = self._teacher_cards()
+            if len(cards) == 1:
+                uid = next(iter(cards))
+        if not uid:
+            QMessageBox.information(
+                self,
+                "Clear teacher card",
+                "Enroll a card first, or clear from a reader that just enrolled one.",
+            )
+            return
+        name = self._teacher_cards().get(uid) or uid
         reply = QMessageBox.question(
             self,
             "Clear teacher card",
-            "Clear the teacher card?",
+            f"Remove the teacher card for {name} from every reader?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
-        self.parent.clear_teacher_card()
+        self.parent.clear_teacher_card(uid)
+        self._last_enrolled_uid = None
         self._refresh_teacher_card_status()
 
     def eventFilter(self, obj, event):
@@ -1409,16 +1452,21 @@ class SettingsOverlay(QWidget):
         config = getattr(self.parent, 'device_config', {}) or {}
         classroom_id = config.get('classroom_id', '') or ''
         classroom_label = config.get('classroom_label', '') or ''
-        teacher_name = config.get('teacher_name', '') or ''
 
         self.classroom_id_input.setText(classroom_id)
         self.classroom_label_input.setText(classroom_label)
-        self.teacher_name_input.setText(teacher_name)
+        if not self.teacher_name_input.text().strip():
+            self.teacher_name_input.setText("")
 
         if classroom_id:
             display_label = classroom_label or f"Classroom {classroom_id}"
-            teacher_display = teacher_name or "Teacher not set"
-            status = f"Current: {display_label} • {teacher_display}"
+            logged_in = ""
+            if hasattr(self.parent, "logged_in_teacher_name"):
+                logged_in = self.parent.logged_in_teacher_name()
+            if logged_in:
+                status = f"Current: {display_label} • Logged in: {logged_in}"
+            else:
+                status = f"Current: {display_label} • Nobody logged in"
         else:
             status = "Current: Not configured"
         self.classroom_status_label.setText(status)
@@ -1429,7 +1477,6 @@ class SettingsOverlay(QWidget):
         """Persist classroom settings through the parent GUI."""
         classroom_id = self.classroom_id_input.text().strip()
         classroom_label = self.classroom_label_input.text().strip()
-        teacher_name = self.teacher_name_input.text().strip()
 
         if not classroom_id:
             QMessageBox.warning(self, "Missing Classroom ID", "Please enter a classroom ID or number for this device.")
@@ -1437,7 +1484,7 @@ class SettingsOverlay(QWidget):
             return
 
         try:
-            self.parent.save_classroom_settings(classroom_id, classroom_label, teacher_name)
+            self.parent.save_classroom_settings(classroom_id, classroom_label)
             self.populate_classroom_fields()
             QMessageBox.information(self, "Saved", "Classroom settings updated successfully.")
         except Exception as exc:
@@ -2392,6 +2439,31 @@ class TeacherMenuOverlay(QWidget):
         )
         self.line_btn.clicked.connect(self._open_bathroom_line)
         card_box.addWidget(self.line_btn)
+
+        session_row = QHBoxLayout()
+        session_row.setSpacing(10)
+        self.login_btn = QPushButton("Log in")
+        self.logout_btn = QPushButton("Log out")
+        for btn in (self.login_btn, self.logout_btn):
+            btn.setMinimumHeight(44)
+            btn.setFont(QFont("Arial", 14, QFont.Bold))
+            btn.setStyleSheet(
+                "QPushButton { background: #0f766e; color: white; border: none; border-radius: 12px; }"
+                "QPushButton:pressed { background: #115e59; }"
+                "QPushButton:disabled { background: #f1f5f9; color: #94a3b8; }"
+            )
+            session_row.addWidget(btn, 1)
+        self.login_btn.clicked.connect(self._log_in)
+        self.logout_btn.clicked.connect(self._log_out)
+        card_box.addLayout(session_row)
+
+        self.session_label = QLabel("")
+        self.session_label.setAlignment(Qt.AlignCenter)
+        self.session_label.setWordWrap(True)
+        self.session_label.setFont(QFont("Arial", 13))
+        self.session_label.setStyleSheet("color: #475569;")
+        card_box.addWidget(self.session_label)
+
         root.addWidget(card, 1)
 
         self.cancel_btn = QPushButton("Cancel")
@@ -2414,7 +2486,10 @@ class TeacherMenuOverlay(QWidget):
         self._clear_notice()
         self._print_label.hide()
         self.status_pill.show()
-        name = (getattr(self.parent, "teacher_name", "") or "").strip()
+        if hasattr(self.parent, "menu_teacher_name"):
+            name = self.parent.menu_teacher_name()
+        else:
+            name = (getattr(self.parent, "teacher_name", "") or "").strip()
         self.heading.setText(name or "Teacher")
         self._refresh_status()
         if self.parent:
@@ -2441,6 +2516,10 @@ class TeacherMenuOverlay(QWidget):
         self.cancel_btn.setEnabled(enabled)
         if hasattr(self, "line_btn"):
             self.line_btn.setEnabled(enabled)
+        if hasattr(self, "login_btn"):
+            self.login_btn.setEnabled(enabled)
+        if hasattr(self, "logout_btn"):
+            self.logout_btn.setEnabled(enabled)
 
     def _refresh_status(self):
         if self._printing:
@@ -2463,11 +2542,47 @@ class TeacherMenuOverlay(QWidget):
             self.waiting_label.setText(f"{waiting} waiting")
         else:
             self.waiting_label.setText("No one waiting")
+        if hasattr(self, "session_label"):
+            logged_in = ""
+            if hasattr(self.parent, "logged_in_teacher_name"):
+                logged_in = self.parent.logged_in_teacher_name()
+            if logged_in:
+                self.session_label.setText(f"Logged in: {logged_in}")
+            else:
+                self.session_label.setText("Nobody logged in")
 
     def _open_bathroom_line(self):
         if self._printing:
             return
         self.parent.show_bathroom_line_manager()
+
+    def _log_in(self):
+        if self._printing:
+            return
+        self._clear_notice()
+        if not hasattr(self.parent, "teacher_log_in"):
+            self.show_notice("Log in is not available.")
+            return
+        ok, message = self.parent.teacher_log_in()
+        if ok:
+            self._refresh_status()
+            self.show_notice(message)
+        else:
+            self.show_notice(message or "Could not log in.")
+
+    def _log_out(self):
+        if self._printing:
+            return
+        self._clear_notice()
+        if not hasattr(self.parent, "teacher_log_out"):
+            self.show_notice("Log out is not available.")
+            return
+        ok, message = self.parent.teacher_log_out()
+        if ok:
+            self._refresh_status()
+            self.show_notice(message)
+        else:
+            self.show_notice(message or "Could not log out.")
 
     def _end_outings(self):
         if self._printing:
