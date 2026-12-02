@@ -345,23 +345,49 @@ class NFCReaderGUI(QMainWindow):
     def _refresh_logged_in_teacher(self):
         if not hasattr(self, "db"):
             self._logged_in_teacher = None
+            self._sync_home_for_teacher_session()
             return None
         try:
             self._logged_in_teacher = self.db.get_logged_in_teacher()
         except Exception as exc:
             print(f"[TEACHER] get_logged_in_teacher: {exc}")
             self._logged_in_teacher = None
+        self._sync_home_for_teacher_session()
         return self._logged_in_teacher
 
     def logged_in_teacher_name(self):
         teacher = getattr(self, "_logged_in_teacher", None) or {}
         return (teacher.get("teacher_name") or "").strip()
 
+    def teacher_is_signed_in(self):
+        return bool(self.logged_in_teacher_name() or (
+            (getattr(self, "_logged_in_teacher", None) or {}).get("teacher_uid") or ""
+        ).strip())
+
     def menu_teacher_name(self):
         name = (getattr(self, "_menu_teacher_name", "") or "").strip()
         if name:
             return name
         return self.logged_in_teacher_name()
+
+    def _sync_home_for_teacher_session(self):
+        """Hide destination tiles until a teacher is signed in."""
+        if not hasattr(self, "home"):
+            return
+        signed_in = self.teacher_is_signed_in()
+        self.home.set_student_destinations_available(
+            signed_in,
+            message="Ask a teacher to sign in",
+        )
+        if not signed_in:
+            self._base_prompt_text = "Ask a teacher to sign in"
+            if not getattr(self, "_prompt_override_active", False):
+                self.prompt.setText(self._base_prompt_text)
+        else:
+            self._base_prompt_text = self.BASE_PROMPT
+            if not getattr(self, "_prompt_override_active", False):
+                # Let update_prompt_status fill the live status on the next tick.
+                self.prompt.setText(self.BASE_PROMPT)
     
     def load_schedule_from_firebase(self):
         """Load school schedule from Firebase, or use default if unavailable"""
@@ -713,11 +739,29 @@ class NFCReaderGUI(QMainWindow):
         """Show the keypad overlay for manual ID entry"""
         self.keypad_overlay.show_overlay()
 
+    def _student_has_active_outing(self, nfc_uid, student_id):
+        identifier = normalize_nfc_uid(nfc_uid or "") or normalize_student_id_key(student_id or "")
+        if not identifier:
+            return False
+        try:
+            return bool(
+                self.db.is_on_break(identifier)
+                or self.db.is_at_nurse(identifier)
+                or self.db.is_at_water(identifier)
+                or self.db.is_at_guidance(identifier)
+            )
+        except Exception:
+            return False
+
     def _present_student(self, name, nfc_uid, student_id):
         """A known student tapped or entered an ID."""
         if self.keypad_overlay.isVisible():
             self.keypad_overlay.hide()
         entry = self._line_entry(student_id, nfc_uid, name)
+        ending = self._student_has_active_outing(nfc_uid, student_id)
+        if not ending and not self.teacher_is_signed_in():
+            self.show_error_message("Ask a teacher to sign in")
+            return
         their_turn = self.bathroom_line.is_front(entry) and not self._bathroom_is_busy()
         if their_turn:
             if self._refuse_new_student_outing():
@@ -734,6 +778,8 @@ class NFCReaderGUI(QMainWindow):
             return
         if self.bathroom_line.contains(entry):
             self._show_line_place(entry)
+            return
+        if not ending and self._refuse_new_student_outing():
             return
         self.break_picker_overlay.show_for_student(
             name, nfc_uid=nfc_uid or "", student_id=student_id or ""
@@ -779,18 +825,26 @@ class NFCReaderGUI(QMainWindow):
 
     def show_bathroom_overlay(self):
         """Show the bathroom break overlay"""
+        if self._refuse_new_student_outing():
+            return
         QTimer.singleShot(0, self.bathroom_overlay.show_overlay)
 
     def show_nurse_overlay(self):
         """Show the nurse visit overlay"""
+        if self._refuse_new_student_outing():
+            return
         QTimer.singleShot(0, self.nurse_overlay.show_overlay)
     
     def show_water_overlay(self):
         """Show the water fountain overlay"""
+        if self._refuse_new_student_outing():
+            return
         QTimer.singleShot(0, self.water_overlay.show_overlay)
 
     def show_guidance_overlay(self):
         """Show the guidance office overlay"""
+        if self._refuse_new_student_outing():
+            return
         QTimer.singleShot(0, self.guidance_overlay.show_overlay)
 
     def show_pass_out_overlay(self):
@@ -947,7 +1001,7 @@ class NFCReaderGUI(QMainWindow):
         return True, "Logged in."
 
     def teacher_log_out(self):
-        """Clear the logged-in teacher for this classroom."""
+        """Clear the logged-in teacher and end every active outing in this classroom."""
         current = getattr(self, "_logged_in_teacher", None) or {}
         ok, result = self.db.teacher_logout(
             teacher_uid=current.get("teacher_uid") or "",
@@ -955,12 +1009,20 @@ class NFCReaderGUI(QMainWindow):
         )
         if not ok:
             return False, result
+        ended_count, errors = self._end_all_active_outings()
+        if errors:
+            print(f"[TEACHER] Logout ended {ended_count} outing(s) with errors: {errors}")
         self._refresh_logged_in_teacher()
         self.update_header_datetime()
+        if ended_count:
+            return True, f"Logged out. Ended {ended_count} outing(s)."
         return True, "Logged out."
 
     def _refuse_new_student_outing(self):
-        """True when a new outing or line join is refused outside a period."""
+        """True when a new outing or line join is refused."""
+        if not self.teacher_is_signed_in():
+            self.show_error_message("Ask a teacher to sign in")
+            return True
         now = datetime.now()
         if student_outing_allowed(now, self.SCHEDULE):
             return False
@@ -972,6 +1034,48 @@ class NFCReaderGUI(QMainWindow):
         else:
             self.show_error_message("Hall passes are not available after school.")
         return True
+
+    def _end_all_active_outings(self):
+        """End every open outing for this classroom. Returns (ended_count, errors)."""
+        try:
+            outings = self.db.get_active_outings() or []
+        except Exception as exc:
+            print(f"[OUTINGS] get_active_outings failed: {exc}")
+            return 0, [str(exc)]
+
+        ended_count = 0
+        errors = []
+        for outing in outings:
+            uid = outing.get("student_uid", "")
+            name = outing.get("student_name") or "Student"
+            otype = outing.get("type")
+            try:
+                if otype == "Bathroom":
+                    success, message = self.db.end_bathroom_break(uid)
+                elif otype == "Nurse":
+                    success, message = self.db.end_nurse_visit(nfc_uid=uid)
+                elif otype == "Water":
+                    success, message = self.db.end_water_visit(nfc_uid=uid)
+                elif otype == "Guidance":
+                    success, message = self.db.end_guidance_visit(nfc_uid=uid)
+                else:
+                    success, message = False, f"Unknown type: {otype}"
+                if success:
+                    ended_count += 1
+                else:
+                    errors.append(f"{name} ({otype}): {message}")
+            except Exception as exc:
+                error_msg = f"{name} ({otype}): {exc}"
+                print(f"Error ending break for {error_msg}")
+                errors.append(error_msg)
+
+        if hasattr(self, "settings_overlay"):
+            try:
+                self.settings_overlay.update_active_breaks_status()
+            except Exception:
+                pass
+        self._refresh_outing_ui()
+        return ended_count, errors
 
     def end_active_outings(self, dialog_parent):
         """End every active outing for this classroom.
@@ -1010,35 +1114,7 @@ class NFCReaderGUI(QMainWindow):
             if reply != QMessageBox.Yes:
                 return False
 
-            ended_count = 0
-            errors = []
-            for outing in outings:
-                uid = outing.get("student_uid", "")
-                name = outing["student_name"]
-                otype = outing["type"]
-                try:
-                    if otype == "Bathroom":
-                        success, message = self.db.end_bathroom_break(uid)
-                    elif otype == "Nurse":
-                        success, message = self.db.end_nurse_visit(nfc_uid=uid)
-                    elif otype == "Water":
-                        success, message = self.db.end_water_visit(nfc_uid=uid)
-                    elif otype == "Guidance":
-                        success, message = self.db.end_guidance_visit(nfc_uid=uid)
-                    else:
-                        success, message = False, f"Unknown type: {otype}"
-                    if success:
-                        ended_count += 1
-                    else:
-                        errors.append(f"{name} ({otype}): {message}")
-                except Exception as exc:
-                    error_msg = f"{name} ({otype}): {exc}"
-                    print(f"Error ending break for {error_msg}")
-                    errors.append(error_msg)
-
-            if hasattr(self, "settings_overlay"):
-                self.settings_overlay.update_active_breaks_status()
-            self._refresh_outing_ui()
+            ended_count, errors = self._end_all_active_outings()
 
             if errors:
                 error_text = "\n".join(errors[:5])
@@ -1715,7 +1791,9 @@ class NFCReaderGUI(QMainWindow):
                 self._refresh_line_views()
             remaining = self.bathroom_line.remaining_seconds(now, bathroom_free)
             if hasattr(self, "home"):
-                self.home.leave_line_btn.setVisible(remaining is not None)
+                self.home.leave_line_btn.setVisible(
+                    remaining is not None and self.teacher_is_signed_in()
+                )
 
             try:
                 outings = self.db.get_active_outings()
@@ -1725,6 +1803,9 @@ class NFCReaderGUI(QMainWindow):
 
             self._update_visit_button_labels(outings)
             if self._prompt_override_active:
+                return
+            if not self.teacher_is_signed_in():
+                self.prompt.setText("Ask a teacher to sign in")
                 return
 
             waiting = self.bathroom_line.count()

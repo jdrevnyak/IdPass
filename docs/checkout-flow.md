@@ -15,7 +15,7 @@ Two surfaces share one record of students and outings.
 
 The reader is online-first. While the network is up, writes go to the shared database and other readers for the same classroom see them. If the network is down, the reader keeps working on a local copy and sends those records up when the connection returns. The bathroom line lives only on that reader, and only while the reader stays on the same classroom.
 
-The home screen is four destination tiles — Bathroom, Nurse, Water, Guidance — plus a status line, a “students out” pill, the classroom name, the clock and current period, the logged-in teacher when someone is logged in, a Wi-Fi mark, and a settings gear.
+The home screen is four destination tiles — Bathroom, Nurse, Water, Guidance — plus a status line, a “students out” pill, the classroom name, the clock and current period, the logged-in teacher when someone is logged in, a Wi-Fi mark, and a settings gear. When nobody is logged in, the tiles are hidden and the card shows “Ask a teacher to sign in.”
 
 ## How a person is recognized
 
@@ -46,7 +46,7 @@ A successful start records the outing for this classroom, shows a short confirma
 
 The same student tapping or submitting the same destination again within 4 seconds is ignored, so one card read cannot start and end an outing.
 
-Students can start an outing during a scheduled period whether or not anyone is logged in. During passing, and before the first bell or after the last period, a student cannot start an outing or join the bathroom line. Ending an outing that is still open still works.
+Students can start an outing only while a teacher is logged in and a scheduled period is running. During passing, and before the first bell or after the last period, a student cannot start an outing or join the bathroom line. Logging out ends every active outing in this classroom.
 
 ### One outing at a time for this student
 
@@ -113,7 +113,7 @@ From the first bell through the end of the last period, including passing, a tea
 
 ### Log in and log out
 
-Log in makes that teacher the **logged-in teacher** for this classroom and replaces whoever was logged in. Log out leaves nobody. The bell does not log anyone out. Logging in on another classroom’s reader leaves this room as it is. Every reader with the same classroom id shows the same person. A new school day starts with nobody logged in.
+Log in makes that teacher the **logged-in teacher** for this classroom and replaces whoever was logged in. Log out leaves nobody and ends every active outing in this classroom. The bell does not log anyone out. Logging in on another classroom’s reader leaves this room as it is. Every reader with the same classroom id shows the same person. A new school day starts with nobody logged in.
 
 A pass out does not log anyone in.
 
@@ -134,7 +134,7 @@ A teacher-card tap opens the teacher menu. It shows the teacher who tapped, how 
 | Reprint last pass | Prints the last hall pass from this reader session again |
 | Bathroom line | Lists who is waiting. The teacher can remove one student or clear the line |
 | Log in | Makes the teacher who tapped the logged-in teacher for this classroom |
-| Log out | Clears the logged-in teacher for this classroom |
+| Log out | Clears the logged-in teacher and ends every active outing in this classroom |
 
 A second teacher-card tap closes the menu, unless a pass is currently printing.
 
