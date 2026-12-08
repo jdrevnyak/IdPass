@@ -21,7 +21,7 @@ The home screen is four destination tiles â€” Bathroom, Nurse, Water, Guidance â
 
 A card tap is read before anything else on the screen, except while a modal dialog or the settings PIN pad is open.
 
-1. If the card is a **teacher card**, and it is between the first bell and the end of the last period (including passing), it logs that teacher in when nobody is logged in. The teacher menu stays closed. If someone is already logged in, the same tap opens the teacher menu. The teacher card wins even when that same card is also linked to a student. A second read of the teacher card within about a second is ignored, so a card left on the reader does not log in twice or open and close the menu. Before the first bell and after the last period the tap is refused.
+1. If the card is a **teacher card**, and it is between the first bell and the end of the last period (including passing), it logs that teacher in when nobody is logged in. The teacher menu stays closed. If someone is already logged in, the same tap opens the teacher menu. The teacher card wins even when that same card is also linked to a student. The reader keeps reporting a badge that stays on it. Those reports are the same tap, so logging in does not open the teacher menu. A later tap, after the badge has left the reader, opens the menu when someone is already logged in. Before the first bell and after the last period the tap is refused.
 2. If the card belongs to a student, the reader presents that student.
 3. If the card is unknown and some students have no card yet, the reader offers to link it. After a link, the student taps again to start an outing.
 4. If the card is unknown and every student already has a card, the reader says so and stops.

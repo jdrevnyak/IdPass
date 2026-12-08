@@ -162,6 +162,7 @@ class NFCReaderGUI(QMainWindow):
         self._pass_print_token = 0
         self._pass_print_callback = None
         self._last_teacher_toggle = None
+        self._last_teacher_card_seen = ""
 
         # Auto-end breaks during passing periods
         self._last_period = None
@@ -958,16 +959,25 @@ class NFCReaderGUI(QMainWindow):
             print(f"[TEACHER] list_teacher_cards: {exc}")
             return {}
 
-    def _accept_teacher_toggle(self):
-        """Ignore a second read of the teacher card within about a second."""
+    def _accept_teacher_toggle(self, uid=""):
+        """True for a new badge tap. A card left on the reader is one tap.
+
+        The reader reports the same card every few hundred milliseconds while
+        it stays in the field. Each report refreshes the window, so the login
+        tap cannot be followed by the teacher menu.
+        """
         now = datetime.now()
+        card_uid = normalize_nfc_uid(uid or "")
         previous = self._last_teacher_toggle
+        previous_uid = getattr(self, "_last_teacher_card_seen", "")
+        self._last_teacher_toggle = now
+        self._last_teacher_card_seen = card_uid
         if (
             previous is not None
+            and (not card_uid or previous_uid == card_uid)
             and (now - previous).total_seconds() < self._TEACHER_TAP_WINDOW_S
         ):
             return False
-        self._last_teacher_toggle = now
         return True
 
     def _remember_teacher_card(self, uid):
@@ -990,7 +1000,7 @@ class NFCReaderGUI(QMainWindow):
 
     def _login_from_teacher_card(self, uid):
         """Log in the teacher on this badge. Does not open the teacher menu."""
-        if not self._accept_teacher_toggle():
+        if not self._accept_teacher_toggle(uid):
             return
         if not self._teacher_card_allowed_now(
             "Teacher log in is only available during the school day."
@@ -1011,7 +1021,7 @@ class NFCReaderGUI(QMainWindow):
         self._open_teacher_menu(uid)
 
     def _open_teacher_menu(self, uid=None):
-        if not self._accept_teacher_toggle():
+        if not self._accept_teacher_toggle(uid):
             return
         if not self._teacher_card_allowed_now(
             "Teacher menu is only available during the school day."
@@ -1724,7 +1734,7 @@ class NFCReaderGUI(QMainWindow):
             return
 
         if self.line_manager_overlay.isVisible():
-            if teacher and self._accept_teacher_toggle():
+            if teacher and self._accept_teacher_toggle(uid):
                 self.line_manager_overlay.hide()
             return
 
