@@ -60,6 +60,7 @@ class NFCReaderGUI(QMainWindow):
     RED_LED_PIN = 18      # GPIO 18 - Students are out
     GREEN_LED_PIN = 16    # GPIO 16 - No students out
     BASE_PROMPT = "Select your hall pass destination"
+    TEACHER_SIGNIN_PROMPT = "Teacher log in"
     _INFO_MESSAGE_MS = 3500
     _ERROR_MESSAGE_MS = 7000
     _VISIT_ACTION_COOLDOWN_S = 4
@@ -377,10 +378,10 @@ class NFCReaderGUI(QMainWindow):
         signed_in = self.teacher_is_signed_in()
         self.home.set_student_destinations_available(
             signed_in,
-            message="Ask a teacher to sign in",
+            message=self.TEACHER_SIGNIN_PROMPT,
         )
         if not signed_in:
-            self._base_prompt_text = "Ask a teacher to sign in"
+            self._base_prompt_text = self.TEACHER_SIGNIN_PROMPT
             if not getattr(self, "_prompt_override_active", False):
                 self.prompt.setText(self._base_prompt_text)
         else:
@@ -760,7 +761,7 @@ class NFCReaderGUI(QMainWindow):
         entry = self._line_entry(student_id, nfc_uid, name)
         ending = self._student_has_active_outing(nfc_uid, student_id)
         if not ending and not self.teacher_is_signed_in():
-            self.show_error_message("Ask a teacher to sign in")
+            self.show_error_message(self.TEACHER_SIGNIN_PROMPT)
             return
         their_turn = self.bathroom_line.is_front(entry) and not self._bathroom_is_busy()
         if their_turn:
@@ -969,13 +970,7 @@ class NFCReaderGUI(QMainWindow):
         self._last_teacher_toggle = now
         return True
 
-    def _open_teacher_menu(self, uid=None):
-        if not self._accept_teacher_toggle():
-            return
-        now = datetime.now()
-        if not teacher_menu_allowed(now, self.SCHEDULE):
-            self.show_error_message("Teacher menu is only available during the school day.")
-            return
+    def _remember_teacher_card(self, uid):
         card_uid = normalize_nfc_uid(uid or "")
         name = ""
         if card_uid:
@@ -985,10 +980,48 @@ class NFCReaderGUI(QMainWindow):
                 name = ""
         self._menu_teacher_uid = card_uid
         self._menu_teacher_name = name
+        return card_uid, name
+
+    def _teacher_card_allowed_now(self, denied_message):
+        if teacher_menu_allowed(datetime.now(), self.SCHEDULE):
+            return True
+        self.show_error_message(denied_message)
+        return False
+
+    def _login_from_teacher_card(self, uid):
+        """Log in the teacher on this badge. Does not open the teacher menu."""
+        if not self._accept_teacher_toggle():
+            return
+        if not self._teacher_card_allowed_now(
+            "Teacher log in is only available during the school day."
+        ):
+            return
+        _card_uid, name = self._remember_teacher_card(uid)
+        ok, message = self.teacher_log_in()
+        if ok:
+            self.show_prompt_message(f"{name or 'Teacher'} logged in")
+            return
+        self.show_error_message(message or "Could not log in.")
+
+    def _on_teacher_card(self, uid):
+        """A badge tap logs the teacher in. The menu opens only after someone is signed in."""
+        if not self.teacher_is_signed_in():
+            self._login_from_teacher_card(uid)
+            return
+        self._open_teacher_menu(uid)
+
+    def _open_teacher_menu(self, uid=None):
+        if not self._accept_teacher_toggle():
+            return
+        if not self._teacher_card_allowed_now(
+            "Teacher menu is only available during the school day."
+        ):
+            return
+        self._remember_teacher_card(uid)
         self.teacher_menu.show_overlay()
 
     def teacher_log_in(self):
-        """Make the teacher who opened the menu the logged-in teacher."""
+        """Make the teacher on the last badge tap the logged-in teacher."""
         uid = normalize_nfc_uid(getattr(self, "_menu_teacher_uid", "") or "")
         name = (getattr(self, "_menu_teacher_name", "") or "").strip()
         if not uid and not name:
@@ -1021,7 +1054,7 @@ class NFCReaderGUI(QMainWindow):
     def _refuse_new_student_outing(self):
         """True when a new outing or line join is refused."""
         if not self.teacher_is_signed_in():
-            self.show_error_message("Ask a teacher to sign in")
+            self.show_error_message(self.TEACHER_SIGNIN_PROMPT)
             return True
         now = datetime.now()
         if student_outing_allowed(now, self.SCHEDULE):
@@ -1698,14 +1731,14 @@ class NFCReaderGUI(QMainWindow):
         if self.line_place_overlay.isVisible():
             self.line_place_overlay.hide()
             if teacher:
-                self._open_teacher_menu(uid)
+                self._on_teacher_card(uid)
                 return
 
         visit = self._open_visit_overlay()
         if visit is not None:
             if teacher:
                 visit.hide()
-                self._open_teacher_menu(uid)
+                self._on_teacher_card(uid)
                 return
             visit.process_card(uid)
             return
@@ -1726,12 +1759,12 @@ class NFCReaderGUI(QMainWindow):
         if self.break_picker_overlay.isVisible():
             if teacher:
                 self.break_picker_overlay.hide()
-                self._open_teacher_menu(uid)
+                self._on_teacher_card(uid)
                 return
             self.break_picker_overlay.hide()
 
         if teacher:
-            self._open_teacher_menu(uid)
+            self._on_teacher_card(uid)
             return
 
         print(f"[DEBUG] Processing NFC tap with UID: {uid}")
@@ -1805,7 +1838,7 @@ class NFCReaderGUI(QMainWindow):
             if self._prompt_override_active:
                 return
             if not self.teacher_is_signed_in():
-                self.prompt.setText("Ask a teacher to sign in")
+                self.prompt.setText(self.TEACHER_SIGNIN_PROMPT)
                 return
 
             waiting = self.bathroom_line.count()

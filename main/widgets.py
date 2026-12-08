@@ -451,7 +451,7 @@ class HomeScreen(QWidget):
         )
         card_layout.addWidget(self._tile_scroll, 1)
 
-        self.signin_message = QLabel("Ask a teacher to sign in")
+        self.signin_message = QLabel("Teacher log in")
         self.signin_message.setAlignment(Qt.AlignCenter)
         self.signin_message.setWordWrap(True)
         self.signin_message.setFont(QFont("Arial", 28, QFont.Bold))
@@ -533,10 +533,10 @@ class HomeScreen(QWidget):
     def set_wifi_connected(self, connected):
         self.wifi_icon.set_color("#e2e8f0" if connected else "#ef4444")
 
-    def set_student_destinations_available(self, available, message="Ask a teacher to sign in"):
+    def set_student_destinations_available(self, available, message="Teacher log in"):
         """Show destination tiles when a teacher is signed in; otherwise the sign-in message."""
         self._tile_scroll.setVisible(bool(available))
-        self.signin_message.setText(message or "Ask a teacher to sign in")
+        self.signin_message.setText(message or "Teacher log in")
         self.signin_message.setVisible(not bool(available))
         if available:
             self._size_tiles()

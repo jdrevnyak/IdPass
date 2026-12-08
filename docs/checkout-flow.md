@@ -15,20 +15,20 @@ Two surfaces share one record of students and outings.
 
 The reader is online-first. While the network is up, writes go to the shared database and other readers for the same classroom see them. If the network is down, the reader keeps working on a local copy and sends those records up when the connection returns. The bathroom line lives only on that reader, and only while the reader stays on the same classroom.
 
-The home screen is four destination tiles — Bathroom, Nurse, Water, Guidance — plus a status line, a “students out” pill, the classroom name, the clock and current period, the logged-in teacher when someone is logged in, a Wi-Fi mark, and a settings gear. When nobody is logged in, the tiles are hidden and the card shows “Ask a teacher to sign in.”
+The home screen is four destination tiles — Bathroom, Nurse, Water, Guidance — plus a status line, a “students out” pill, the classroom name, the clock and current period, the logged-in teacher when someone is logged in, a Wi-Fi mark, and a settings gear. When nobody is logged in, the tiles are hidden and the card shows “Teacher log in.”
 
 ## How a person is recognized
 
 A card tap is read before anything else on the screen, except while a modal dialog or the settings PIN pad is open.
 
-1. If the card is a **teacher card**, and it is between the first bell and the end of the last period (including passing), it opens the teacher menu. The teacher card wins even when that same card is also linked to a student. A second read of the teacher card within about a second is ignored, so a card left on the reader does not open and close the menu. Before the first bell and after the last period the menu stays closed.
+1. If the card is a **teacher card**, and it is between the first bell and the end of the last period (including passing), it logs that teacher in when nobody is logged in. The teacher menu stays closed. If someone is already logged in, the same tap opens the teacher menu. The teacher card wins even when that same card is also linked to a student. A second read of the teacher card within about a second is ignored, so a card left on the reader does not log in twice or open and close the menu. Before the first bell and after the last period the tap is refused.
 2. If the card belongs to a student, the reader presents that student.
 3. If the card is unknown and some students have no card yet, the reader offers to link it. After a link, the student taps again to start an outing.
 4. If the card is unknown and every student already has a card, the reader says so and stops.
 
 A student can also type an ID. Tapping the status line opens a keypad. The same present-student path runs once the ID matches.
 
-While a destination keypad is already open, a student card completes that destination instead of opening the picker. A teacher card closes that screen and opens the teacher menu when the school-day window allows it.
+While a destination keypad is already open, a student card completes that destination instead of opening the picker. A teacher card closes that screen. If nobody is logged in, the tap logs that teacher in. If someone is already logged in, it opens the teacher menu when the school-day window allows it.
 
 ## Starting an outing
 
@@ -109,11 +109,11 @@ Two clocks close outings without a return tap.
 
 A teacher card is enrolled once, with that teacher’s name, and every reader recognizes it. Clearing the card or changing the name on any reader updates all of them.
 
-From the first bell through the end of the last period, including passing, a teacher-card tap opens the teacher menu on any reader. Before the first bell and after the last period the menu stays closed.
+From the first bell through the end of the last period, including passing, a teacher-card tap logs that teacher in when nobody is logged in, on any reader, and does not open the teacher menu. Once someone is logged in, the same tap opens the teacher menu. Before the first bell and after the last period the tap is refused.
 
 ### Log in and log out
 
-Log in makes that teacher the **logged-in teacher** for this classroom and replaces whoever was logged in. Log out leaves nobody and ends every active outing in this classroom. The bell does not log anyone out. Logging in on another classroom’s reader leaves this room as it is. Every reader with the same classroom id shows the same person. A new school day starts with nobody logged in.
+A teacher-card tap while nobody is logged in is log in. Log in makes that teacher the **logged-in teacher** for this classroom and replaces whoever was logged in. Log out leaves nobody and ends every active outing in this classroom. The bell does not log anyone out. Logging in on another classroom’s reader leaves this room as it is. Every reader with the same classroom id shows the same person. A new school day starts with nobody logged in.
 
 A pass out does not log anyone in.
 
@@ -125,7 +125,7 @@ When a period ends, including homeroom, one **period record** is saved: the date
 
 ## Teacher menu
 
-A teacher-card tap opens the teacher menu. It shows the teacher who tapped, how many students are out, how many are waiting, and these actions:
+Once a teacher is logged in, a teacher-card tap opens the teacher menu. It shows the teacher who tapped, how many students are out, how many are waiting, and these actions:
 
 | Action | What it does |
 | --- | --- |
