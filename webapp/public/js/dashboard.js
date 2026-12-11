@@ -352,235 +352,133 @@ db.collection('guidance_visits')
     updateStudentsOutDisplay();
   });
 
-// Get today's statistics
+// Today's outing stats + recent activity — one date-bounded listener per
+// collection. ISO start fields sort lexicographically, so a single-field
+// range bills only today's documents (no composite index needed).
+function getTomorrowDate() {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 const today = getTodayDate();
+const tomorrow = getTomorrowDate();
 console.log('[DASHBOARD] Today\'s date:', today);
 
-// Total bathroom breaks today
-db.collection('bathroom_breaks')
-  .onSnapshot((snapshot) => {
-    console.log('[DASHBOARD] Bathroom breaks snapshot received, total docs:', snapshot.size);
-    const todayBreaks = [];
-    snapshot.forEach((doc) => {
-      const data = doc.data();
-      console.log('[DASHBOARD] Break doc:', doc.id, 'data:', data);
-      // Check if break_start exists and matches today's date
-      if (data.break_start) {
-        const breakDate = data.break_start.substring(0, 10); // Extract YYYY-MM-DD
-        console.log('[DASHBOARD] Break date:', breakDate, 'vs today:', today, 'match:', breakDate === today);
-        if (breakDate === today) {
-          todayBreaks.push(data);
-        }
-      }
-    });
-    console.log('[DASHBOARD] Today\'s breaks count:', todayBreaks.length);
+const todayOutings = {
+  bathroom: [],
+  nurse: [],
+  water: [],
+  guidance: []
+};
 
-    document.getElementById('totalBreaksToday').textContent = todayBreaks.length;
+function renderTodayStats() {
+  const todayBreaks = todayOutings.bathroom;
+  document.getElementById('totalBreaksToday').textContent = todayBreaks.length;
+  const completedBreaks = todayBreaks.filter(b => b.duration_minutes && b.duration_minutes > 0);
+  if (completedBreaks.length > 0) {
+    const avgDuration = completedBreaks.reduce((sum, b) => sum + parseInt(b.duration_minutes), 0) / completedBreaks.length;
+    document.getElementById('avgBreakDuration').textContent = Math.round(avgDuration);
+  } else {
+    document.getElementById('avgBreakDuration').textContent = '0';
+  }
 
-    // Calculate average duration (excluding null and 0 durations)
-    const completedBreaks = todayBreaks.filter(b => b.duration_minutes && b.duration_minutes > 0);
-    if (completedBreaks.length > 0) {
-      const avgDuration = completedBreaks.reduce((sum, b) => sum + parseInt(b.duration_minutes), 0) / completedBreaks.length;
-      document.getElementById('avgBreakDuration').textContent = Math.round(avgDuration);
-    } else {
-      document.getElementById('avgBreakDuration').textContent = '0';
-    }
-  });
+  document.getElementById('totalNurseVisits').textContent = todayOutings.nurse.length;
+  document.getElementById('totalWaterVisits').textContent = todayOutings.water.length;
+  document.getElementById('totalGuidanceVisits').textContent = todayOutings.guidance.length;
+}
 
-// Total nurse visits today
-db.collection('nurse_visits')
-  .onSnapshot((snapshot) => {
-    let todayVisits = 0;
-    snapshot.forEach((doc) => {
-      const data = doc.data();
-      if (data.visit_start) {
-        const visitDate = data.visit_start.substring(0, 10); // Extract YYYY-MM-DD
-        if (visitDate === today) {
-          todayVisits++;
-        }
-      }
-    });
-
-    document.getElementById('totalNurseVisits').textContent = todayVisits;
-  });
-
-// Total water visits today
-db.collection('water_visits')
-  .onSnapshot((snapshot) => {
-    let todayVisits = 0;
-    snapshot.forEach((doc) => {
-      const data = doc.data();
-      if (data.visit_start) {
-        const visitDate = data.visit_start.substring(0, 10); // Extract YYYY-MM-DD
-        if (visitDate === today) {
-          todayVisits++;
-        }
-      }
-    });
-
-    document.getElementById('totalWaterVisits').textContent = todayVisits;
-  });
-
-// Total guidance visits today
-db.collection('guidance_visits')
-  .onSnapshot((snapshot) => {
-    let todayVisits = 0;
-    snapshot.forEach((doc) => {
-      const data = doc.data();
-      if (data.visit_start) {
-        const visitDate = data.visit_start.substring(0, 10);
-        if (visitDate === today) {
-          todayVisits++;
-        }
-      }
-    });
-
-    document.getElementById('totalGuidanceVisits').textContent = todayVisits;
-  });
-
-// Recent activity
-function loadRecentActivity() {
-  console.log('[DASHBOARD] Loading recent activity for date:', today);
+function renderRecentActivity() {
   const recentActivityBody = document.getElementById('recentActivityBody');
   const activities = [];
 
-  // Get bathroom breaks
-  db.collection('bathroom_breaks')
-    .get()
-    .then((snapshot) => {
-      console.log('[DASHBOARD] Recent activity - bathroom breaks count:', snapshot.size);
+  todayOutings.bathroom.forEach((data) => {
+    activities.push({
+      name: data.student_name || 'Unknown',
+      type: 'Bathroom',
+      start: data.break_start,
+      end: data.break_end,
+      duration: data.duration_minutes,
+      status: data.break_end ? 'Ended' : 'Active'
+    });
+  });
+  todayOutings.nurse.forEach((data) => {
+    activities.push({
+      name: data.student_name || 'Unknown',
+      type: 'Nurse',
+      start: data.visit_start,
+      end: data.visit_end,
+      duration: data.duration_minutes,
+      status: data.visit_end ? 'Ended' : 'Active'
+    });
+  });
+  todayOutings.water.forEach((data) => {
+    activities.push({
+      name: data.student_name || 'Unknown',
+      type: 'Water',
+      start: data.visit_start,
+      end: data.visit_end,
+      duration: data.duration_minutes,
+      status: data.visit_end ? 'Ended' : 'Active'
+    });
+  });
+  todayOutings.guidance.forEach((data) => {
+    activities.push({
+      name: data.student_name || 'Unknown',
+      type: 'Guidance',
+      start: data.visit_start,
+      end: data.visit_end,
+      duration: data.duration_minutes,
+      status: data.visit_end ? 'Ended' : 'Active'
+    });
+  });
+
+  activities.sort((a, b) => new Date(b.start) - new Date(a.start));
+
+  if (activities.length === 0) {
+    recentActivityBody.innerHTML = '<tr><td colspan="6" class="empty-state">No activity today</td></tr>';
+    return;
+  }
+
+  recentActivityBody.innerHTML = activities.slice(0, 10).map(activity => {
+    const endTime = activity.end ? formatTime(activity.end) : '-';
+    const duration = (activity.duration !== null && activity.duration !== undefined) ? activity.duration + ' min' : '-';
+    const statusBadge = activity.status === 'Active' ? 'badge-active' : 'badge-ended';
+    return `
+      <tr>
+        <td>${activity.name}</td>
+        <td>${activity.type}</td>
+        <td>${formatTime(activity.start)}</td>
+        <td>${endTime}</td>
+        <td>${duration}</td>
+        <td><span class="badge ${statusBadge}">${activity.status}</span></td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function listenTodayOutings(collectionName, startField, key) {
+  db.collection(collectionName)
+    .where(startField, '>=', today)
+    .where(startField, '<', tomorrow)
+    .onSnapshot((snapshot) => {
+      const rows = [];
       snapshot.forEach((doc) => {
-        const data = doc.data();
-        console.log('[DASHBOARD] Recent activity - break:', doc.id, data);
-        // Check if break_start exists and matches today's date
-        if (data.break_start) {
-          const breakDate = data.break_start.substring(0, 10); // Extract YYYY-MM-DD
-          console.log('[DASHBOARD] Recent activity - break date:', breakDate, 'vs today:', today);
-          if (breakDate === today) {
-            activities.push({
-              name: data.student_name || 'Unknown',
-              type: 'Bathroom',
-              start: data.break_start,
-              end: data.break_end,
-              duration: data.duration_minutes,
-              status: data.break_end ? 'Ended' : 'Active'
-            });
-          }
-        }
+        rows.push(doc.data());
       });
-      console.log('[DASHBOARD] Recent activity - activities after breaks:', activities.length);
-
-      // Get nurse visits
-      db.collection('nurse_visits')
-        .get()
-        .then((nurseSnapshot) => {
-          nurseSnapshot.forEach((doc) => {
-            const data = doc.data();
-            if (data.visit_start) {
-              const visitDate = data.visit_start.substring(0, 10); // Extract YYYY-MM-DD
-              if (visitDate === today) {
-                activities.push({
-                  name: data.student_name || 'Unknown',
-                  type: 'Nurse',
-                  start: data.visit_start,
-                  end: data.visit_end,
-                  duration: data.duration_minutes,
-                  status: data.visit_end ? 'Ended' : 'Active'
-                });
-              }
-            }
-          });
-
-          // Get water visits
-          db.collection('water_visits')
-            .get()
-            .then((waterSnapshot) => {
-              waterSnapshot.forEach((doc) => {
-                const data = doc.data();
-                if (data.visit_start) {
-                  const visitDate = data.visit_start.substring(0, 10); // Extract YYYY-MM-DD
-                  if (visitDate === today) {
-                    activities.push({
-                      name: data.student_name || 'Unknown',
-                      type: 'Water',
-                      start: data.visit_start,
-                      end: data.visit_end,
-                      duration: data.duration_minutes,
-                      status: data.visit_end ? 'Ended' : 'Active'
-                    });
-                  }
-                }
-              });
-
-              // Get guidance visits
-              db.collection('guidance_visits')
-                .get()
-                .then((guidanceSnapshot) => {
-                  guidanceSnapshot.forEach((doc) => {
-                    const data = doc.data();
-                    if (data.visit_start) {
-                      const visitDate = data.visit_start.substring(0, 10);
-                      if (visitDate === today) {
-                        activities.push({
-                          name: data.student_name || 'Unknown',
-                          type: 'Guidance',
-                          start: data.visit_start,
-                          end: data.visit_end,
-                          duration: data.duration_minutes,
-                          status: data.visit_end ? 'Ended' : 'Active'
-                        });
-                      }
-                    }
-                  });
-
-                  // Sort by start time (newest first)
-                  activities.sort((a, b) => new Date(b.start) - new Date(a.start));
-                  console.log('[DASHBOARD] Recent activity - final activities:', activities.length, activities);
-
-                  // Display activities
-                  if (activities.length === 0) {
-                    recentActivityBody.innerHTML = '<tr><td colspan="6" class="empty-state">No activity today</td></tr>';
-                  } else {
-                    recentActivityBody.innerHTML = activities.slice(0, 10).map(activity => {
-                      console.log('[DASHBOARD] Rendering activity:', activity);
-                      const endTime = activity.end ? formatTime(activity.end) : '-';
-                      const duration = (activity.duration !== null && activity.duration !== undefined) ? activity.duration + ' min' : '-';
-                      const statusBadge = activity.status === 'Active' ? 'badge-active' : 'badge-ended';
-                      console.log('[DASHBOARD] Formatted - end:', endTime, 'duration:', duration, 'status:', activity.status);
-                      
-                      return `
-                        <tr>
-                          <td>${activity.name}</td>
-                          <td>${activity.type}</td>
-                          <td>${formatTime(activity.start)}</td>
-                          <td>${endTime}</td>
-                          <td>${duration}</td>
-                          <td><span class="badge ${statusBadge}">${activity.status}</span></td>
-                        </tr>
-                      `;
-                    }).join('');
-                  }
-                })
-                .catch((error) => {
-                  console.error('Error loading guidance visits:', error);
-                  recentActivityBody.innerHTML = '<tr><td colspan="6" class="empty-state">Error loading activities</td></tr>';
-                });
-            })
-            .catch((error) => {
-              console.error('Error loading water visits:', error);
-              recentActivityBody.innerHTML = '<tr><td colspan="6" class="empty-state">Error loading activities</td></tr>';
-            });
-        })
-        .catch((error) => {
-          console.error('Error loading nurse visits:', error);
-          recentActivityBody.innerHTML = '<tr><td colspan="6" class="empty-state">Error loading activities</td></tr>';
-        });
-    })
-    .catch((error) => {
-      console.error('Error loading bathroom breaks:', error);
-      recentActivityBody.innerHTML = '<tr><td colspan="6" class="empty-state">Error loading activities</td></tr>';
+      todayOutings[key] = rows;
+      renderTodayStats();
+      renderRecentActivity();
+    }, (error) => {
+      console.error(`[DASHBOARD] Error listening to ${collectionName}:`, error);
     });
 }
 
-loadRecentActivity();
+listenTodayOutings('bathroom_breaks', 'break_start', 'bathroom');
+listenTodayOutings('nurse_visits', 'visit_start', 'nurse');
+listenTodayOutings('water_visits', 'visit_start', 'water');
+listenTodayOutings('guidance_visits', 'visit_start', 'guidance');
 

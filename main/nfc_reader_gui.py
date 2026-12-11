@@ -656,11 +656,10 @@ class NFCReaderGUI(QMainWindow):
         self._last_period = current_period
 
         # The period is rendered alongside the clock text in the top bar.
+        # Do not refresh the logged-in teacher here — that used to re-download
+        # every teacher_session_event once a second. Login, logout, startup,
+        # classroom change, and midnight already refresh.
         self._current_period = current_period
-        try:
-            self._refresh_logged_in_teacher()
-        except Exception:
-            pass
         self.update_header_datetime()
 
     def _auto_end_all_breaks_during_passing(self):

@@ -97,6 +97,10 @@ class OnlineFirstDatabase:
         self._outing_snapshot: List[Dict] = []
         self._outing_listeners_active = False
         self._teacher_cards_cache: Dict[str, str] = {}
+        # Logged-in teacher for the current school day. Avoids re-querying
+        # teacher_session_events on every GUI clock tick.
+        self._logged_in_teacher_cache = None  # (school_day, teacher_or_None)
+        self._logged_in_teacher_cache_lock = threading.Lock()
 
         # Initialize system
         self.init_databases()
@@ -218,11 +222,13 @@ class OnlineFirstDatabase:
         if self.local_db:
             self.local_db.set_classroom_id(self.classroom_id)
 
-        # Restart listeners when classroom changes so the filter matches.
-        if self.classroom_id != old_classroom_id and self._outing_listeners_active:
-            print(f"[ONLINE-FIRST] Classroom changed ({old_classroom_id!r} -> {self.classroom_id!r}), restarting outing listeners")
-            self._stop_outing_listeners()
-            self._start_outing_listeners()
+        if self.classroom_id != old_classroom_id:
+            self._invalidate_logged_in_teacher_cache()
+            # Restart listeners when classroom changes so the filter matches.
+            if self._outing_listeners_active:
+                print(f"[ONLINE-FIRST] Classroom changed ({old_classroom_id!r} -> {self.classroom_id!r}), restarting outing listeners")
+                self._stop_outing_listeners()
+                self._start_outing_listeners()
 
     def backfill_active_records(self):
         """Backfill Firestore documents missing classroom metadata."""
@@ -1238,6 +1244,7 @@ class OnlineFirstDatabase:
             self.local_db.add_teacher_session_event(event, synced=synced)
         elif not synced:
             return False, "Unable to record teacher session."
+        self._invalidate_logged_in_teacher_cache()
         return True, event
 
     def list_teacher_session_events(self, on_date=None):
@@ -1268,10 +1275,24 @@ class OnlineFirstDatabase:
             events = list(by_id.values())
         return events
 
+    def _invalidate_logged_in_teacher_cache(self):
+        with self._logged_in_teacher_cache_lock:
+            self._logged_in_teacher_cache = None
+
     def get_logged_in_teacher(self, as_of=None):
         when = as_of or datetime.now()
-        events = self.list_teacher_session_events(on_date=when.date())
-        return logged_in_teacher(events, as_of=when, school_day=when.date())
+        school_day = when.date()
+        with self._logged_in_teacher_cache_lock:
+            cached = self._logged_in_teacher_cache
+            if cached is not None and cached[0] == school_day and as_of is None:
+                return cached[1]
+        events = self.list_teacher_session_events(on_date=school_day)
+        teacher = logged_in_teacher(events, as_of=when, school_day=school_day)
+        # Only memoize "now" lookups. Historical as_of queries stay uncached.
+        if as_of is None:
+            with self._logged_in_teacher_cache_lock:
+                self._logged_in_teacher_cache = (school_day, teacher)
+        return teacher
 
     def teacher_login(self, teacher_uid, teacher_name, at=None):
         return self.record_teacher_session_event(

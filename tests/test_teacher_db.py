@@ -3,6 +3,7 @@
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime
 
@@ -23,6 +24,8 @@ def offline_db(path, classroom_id="214"):
     db.teacher_name = ""
     db.classroom_context = {"classroom_id": classroom_id}
     db._teacher_cards_cache = {}
+    db._logged_in_teacher_cache = None
+    db._logged_in_teacher_cache_lock = threading.Lock()
     db._cache = {}
     db._throttle = {}
     return db

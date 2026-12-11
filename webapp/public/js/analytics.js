@@ -92,68 +92,35 @@ async function loadAnalytics() {
   }
 
   try {
-    // Load bathroom breaks
-    const breaksSnapshot = await db.collection('bathroom_breaks').get();
-    analyticsData.breaks = [];
-    breaksSnapshot.forEach((doc) => {
-      const data = doc.data();
-      if (data.break_start) {
-        const breakDate = data.break_start.split('T')[0];
-        if (breakDate >= startDate && breakDate <= endDate) {
-          // Filter by student if selected
-          if (!filterStudent || data.student_uid === filterStudent) {
-            analyticsData.breaks.push(data);
-          }
-        }
-      }
-    });
+    // Inclusive end date → exclusive next-day bound for ISO start fields.
+    const endExclusive = (() => {
+      const d = new Date(`${endDate}T00:00:00`);
+      d.setDate(d.getDate() + 1);
+      const year = d.getFullYear();
+      const month = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${year}-${month}-${day}`;
+    })();
 
-    // Load nurse visits
-    const nurseSnapshot = await db.collection('nurse_visits').get();
-    analyticsData.nurses = [];
-    nurseSnapshot.forEach((doc) => {
-      const data = doc.data();
-      if (data.visit_start) {
-        const visitDate = data.visit_start.split('T')[0];
-        if (visitDate >= startDate && visitDate <= endDate) {
-          // Filter by student if selected
-          if (!filterStudent || data.student_uid === filterStudent) {
-            analyticsData.nurses.push(data);
-          }
+    async function loadRange(collectionName, startField) {
+      const snapshot = await db.collection(collectionName)
+        .where(startField, '>=', startDate)
+        .where(startField, '<', endExclusive)
+        .get();
+      const rows = [];
+      snapshot.forEach((doc) => {
+        const data = doc.data();
+        if (!filterStudent || data.student_uid === filterStudent) {
+          rows.push(data);
         }
-      }
-    });
+      });
+      return rows;
+    }
 
-    // Load water visits
-    const waterSnapshot = await db.collection('water_visits').get();
-    analyticsData.water = [];
-    waterSnapshot.forEach((doc) => {
-      const data = doc.data();
-      if (data.visit_start) {
-        const visitDate = data.visit_start.split('T')[0];
-        if (visitDate >= startDate && visitDate <= endDate) {
-          // Filter by student if selected
-          if (!filterStudent || data.student_uid === filterStudent) {
-            analyticsData.water.push(data);
-          }
-        }
-      }
-    });
-
-    // Load guidance visits
-    const guidanceSnapshot = await db.collection('guidance_visits').get();
-    analyticsData.guidance = [];
-    guidanceSnapshot.forEach((doc) => {
-      const data = doc.data();
-      if (data.visit_start) {
-        const visitDate = data.visit_start.split('T')[0];
-        if (visitDate >= startDate && visitDate <= endDate) {
-          if (!filterStudent || data.student_uid === filterStudent) {
-            analyticsData.guidance.push(data);
-          }
-        }
-      }
-    });
+    analyticsData.breaks = await loadRange('bathroom_breaks', 'break_start');
+    analyticsData.nurses = await loadRange('nurse_visits', 'visit_start');
+    analyticsData.water = await loadRange('water_visits', 'visit_start');
+    analyticsData.guidance = await loadRange('guidance_visits', 'visit_start');
 
     // Calculate and display statistics
     const studentName = filterStudent ? document.getElementById('filterStudent').selectedOptions[0].textContent : 'All Students';

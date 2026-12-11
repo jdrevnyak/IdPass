@@ -7,7 +7,7 @@ All data (students, breaks, nurse visits) is stored in Firestore.
 
 import firebase_admin
 from firebase_admin import credentials, firestore
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 import os
 import threading
 from typing import Callable, Optional, Tuple, List, Dict
@@ -1333,15 +1333,31 @@ class FirebaseDatabase:
         if not classroom_id:
             return []
         try:
-            docs = (
-                self.db.collection("teacher_session_events")
-                .where(filter=_FF("classroom_id", "==", classroom_id))
-                .get()
+            query = self.db.collection("teacher_session_events").where(
+                filter=_FF("classroom_id", "==", classroom_id)
             )
-            events = []
+            # Bound to one school day in Firestore so we never bill the full
+            # classroom history. ISO `at` strings sort lexicographically.
             day = None
             if on_date is not None:
-                day = on_date.isoformat() if hasattr(on_date, "isoformat") else str(on_date)
+                if hasattr(on_date, "isoformat"):
+                    day = on_date.isoformat()
+                    next_day = (on_date + timedelta(days=1)).isoformat()
+                else:
+                    day = str(on_date)
+                    try:
+                        parsed = datetime.strptime(day, "%Y-%m-%d").date()
+                        next_day = (parsed + timedelta(days=1)).isoformat()
+                    except ValueError:
+                        next_day = None
+                if day and next_day:
+                    query = (
+                        query.where(filter=_FF("at", ">=", day)).where(
+                            filter=_FF("at", "<", next_day)
+                        )
+                    )
+            docs = query.get()
+            events = []
             for doc in docs:
                 data = doc.to_dict() or {}
                 at = str(data.get("at") or "")
